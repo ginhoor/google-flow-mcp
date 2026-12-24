@@ -21,7 +21,9 @@ import {
   estimateMinimumCredits,
 } from "../src/credits.mjs";
 import {
+  buildEditUrlFromTile,
   durationToSliderIndex,
+  extractStandaloneProgressPercents,
   matchDownloadMenuItem,
   parseCreditsFromText,
   resolveImageModelLabel,
@@ -325,12 +327,12 @@ test("extractCreditCandidates parses formatted balances", () => {
   assert.equal(res[1].number, 10000);
 });
 
-test("MCP JSON-RPC exposes all 14 v0.4.0 tools and serves status/settings/list", async () => {
+test("MCP JSON-RPC exposes all 14 v0.4.1 tools and serves status/settings/list", async () => {
   const { dir, cfg } = makeTempConfig();
   try {
     const init = await handleRpcRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, cfg);
     assert.equal(init.result.serverInfo.name, "google-flow-mcp");
-    assert.equal(init.result.serverInfo.version, "0.4.0");
+    assert.equal(init.result.serverInfo.version, "0.4.1");
     assert.ok(init.result.instructions.includes("watch"));
 
     const list = await handleRpcRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, cfg);
@@ -364,4 +366,32 @@ test("MCP JSON-RPC exposes all 14 v0.4.0 tools and serves status/settings/list",
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("buildEditUrlFromTile and extractStandaloneProgressPercents prevent video-tile and prompt-% bugs", () => {
+  assert.equal(
+    buildEditUrlFromTile(
+      "https://flow.google.com/project/proj-123/chat/chat-456",
+      "tile-uuid-789"
+    ),
+    "https://flow.google.com/project/proj-123/edit/tile-uuid-789"
+  );
+  assert.equal(buildEditUrlFromTile("https://flow.google.com/project/proj-123/chat/c", ""), null);
+  assert.equal(buildEditUrlFromTile("https://flow.google.com/", "tile-1"), null);
+
+  // Prompt text containing percentages (e.g. "85% opacity", "100% cotton") must NOT match as active progress!
+  assert.deepEqual(
+    extractStandaloneProgressPercents([
+      "Keep 85% of skin visible with natural grain",
+      "100% cotton fabric",
+      "opacity: 85%",
+      "50% discount banner",
+    ]),
+    []
+  );
+  // Real standalone Flow progress badges MUST match!
+  assert.deepEqual(
+    extractStandaloneProgressPercents(["42%", "生成中 67%", "Generating 15%", "0%", "99%"]),
+    ["42%", "67%", "15%", "0%", "99%"]
+  );
 });

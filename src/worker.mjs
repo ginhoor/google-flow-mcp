@@ -35,7 +35,7 @@ import {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_SCRIPT = path.resolve(__dirname, "..", "bin", "google-flow-mcp.mjs");
-const WORKER_VERSION = "0.4.0";
+const WORKER_VERSION = "0.4.1";
 
 export function pollIntervalMs(activeCount) {
   if (activeCount <= 1) return 3000;
