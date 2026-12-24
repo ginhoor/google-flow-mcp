@@ -1,0 +1,12 @@
+.DS_Store
+node_modules/
+dist/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+settings.json
+chrome-profile/
+downloads/
+previews/
+worker.lock

@@ -1,0 +1,25 @@
+{
+  "name": "google-flow-mcp",
+  "version": "0.3.0",
+  "description": "Zero-dependency local MCP server & isolated Chrome --app background worker for Google Flow (Omni 1.2 Flash video, Nano Banana 3 image, start/end frame animation, 720p/1080p/4K/8K export).",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ginhoor/google-flow-mcp.git"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "google-flow-mcp": "./bin/google-flow-mcp.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "health": "node ./bin/google-flow-mcp.mjs health",
+    "credits": "node ./bin/google-flow-mcp.mjs credits",
+    "launch": "node ./bin/google-flow-mcp.mjs launch --focus",
+    "inspect": "node ./bin/google-flow-mcp.mjs inspect",
+    "mcp": "node ./bin/google-flow-mcp.mjs mcp"
+  }
+}
