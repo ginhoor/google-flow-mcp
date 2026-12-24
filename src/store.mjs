@@ -1,7 +1,20 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { ensureRuntimeDirs } from "./config.mjs";
+import { clampMaxRunning, ensureRuntimeDirs } from "./config.mjs";
+
+export const TERMINAL_STATES = new Set(["done", "error", "canceled", "unconfirmed"]);
+export const ACTIVE_STATES = new Set(["queued", "starting", "sending", "running", "downloading"]);
+const REQUEST_ID_RE = /^[a-zA-Z0-9._:-]{1,120}$/;
+
+function writeJsonAtomic(filePath, obj) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
 
 export function readSettings(cfg) {
   try {
@@ -16,8 +29,86 @@ export function writeSettings(cfg, patch) {
   ensureRuntimeDirs(cfg);
   const cur = readSettings(cfg);
   const next = { ...cur, ...patch, updatedAt: new Date().toISOString() };
-  fs.writeFileSync(cfg.settingsPath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  if (next.max_running !== undefined) {
+    next.max_running = clampMaxRunning(next.max_running);
+  }
+  writeJsonAtomic(cfg.settingsPath, next);
   return next;
+}
+
+export function getEffectiveSettings(cfg) {
+  const saved = readSettings(cfg);
+  return {
+    defaultProjectUrl: saved.defaultProjectUrl || null,
+    max_running: clampMaxRunning(saved.max_running ?? cfg.maxRunning),
+    max_credits:
+      Number.isInteger(saved.max_credits) && saved.max_credits >= 0
+        ? saved.max_credits
+        : cfg.maxCreditsPerJob,
+    cooldown_ms:
+      Number.isInteger(saved.cooldown_ms) && saved.cooldown_ms >= 0
+        ? saved.cooldown_ms
+        : cfg.cooldownMs,
+  };
+}
+
+export function readReadySnapshot(cfg) {
+  try {
+    if (fs.existsSync(cfg.readyPath)) {
+      return JSON.parse(fs.readFileSync(cfg.readyPath, "utf-8"));
+    }
+  } catch {}
+  return null;
+}
+
+export function writeReadySnapshot(cfg, snap) {
+  ensureRuntimeDirs(cfg);
+  writeJsonAtomic(cfg.readyPath, snap);
+}
+
+export function readCreditsSnapshot(cfg) {
+  try {
+    if (fs.existsSync(cfg.creditsPath)) {
+      return JSON.parse(fs.readFileSync(cfg.creditsPath, "utf-8"));
+    }
+  } catch {}
+  return null;
+}
+
+export function writeCreditsSnapshot(cfg, snap) {
+  ensureRuntimeDirs(cfg);
+  const now = Date.now();
+  const payload = {
+    credits: snap.credits ?? null,
+    reset_text: snap.reset_text ?? null,
+    plan_tier: snap.plan_tier ?? null,
+    source: snap.source || "live",
+    fetched_at: snap.fetched_at || now,
+    fetched_at_iso: new Date(snap.fetched_at || now).toISOString(),
+  };
+  writeJsonAtomic(cfg.creditsPath, payload);
+  return payload;
+}
+
+export function recommendedClientAction(job, runnerSnap = null) {
+  if (!job) return "check_flow_health";
+  const err = String(job.error || "");
+  if (job.state === "done") return "inspect_generated_media";
+  if (job.state === "unconfirmed") return "inspect_flow_do_not_resend";
+  if (job.state === "canceled") return "stopped_no_rollback";
+  if (job.state === "error") {
+    if (err.startsWith("credits_exhausted")) return "top_up_or_wait_for_credits_reset";
+    if (err.startsWith("credit_cap_exceeded")) return "increase_max_credits_or_lower_spec";
+    if (err.includes("needs_login") || err.includes("human_verification")) {
+      return "complete_verification_in_flow_window";
+    }
+    return "inspect_error_before_retry";
+  }
+  if (runnerSnap?.blocked_reason) {
+    return "complete_verification_in_flow_window";
+  }
+  if (job.state === "queued") return "watch_or_wait";
+  return "watch_or_wait";
 }
 
 export class JobStore {
@@ -27,6 +118,8 @@ export class JobStore {
     this.db = new DatabaseSync(cfg.dbPath);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 8000;
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY,
         state TEXT NOT NULL,
@@ -37,16 +130,24 @@ export class JobStore {
         aspect_ratio TEXT,
         prompt TEXT NOT NULL,
         attachments_json TEXT NOT NULL DEFAULT '[]',
+        request_json TEXT,
+        dedup TEXT UNIQUE,
+        chat_url TEXT,
         estimated_credits INTEGER,
         credits_after INTEGER,
         clip_urls_json TEXT NOT NULL DEFAULT '[]',
         output_paths_json TEXT NOT NULL DEFAULT '[]',
         preview_path TEXT,
+        result_json TEXT,
+        progress_text TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        last_activity_at INTEGER,
         error TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, created_at ASC);
     `);
     this.ensureColumns();
   }
@@ -58,12 +159,22 @@ export class JobStore {
     const additions = [
       ["credits_after", "INTEGER"],
       ["clip_urls_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["request_json", "TEXT"],
+      ["dedup", "TEXT"],
+      ["chat_url", "TEXT"],
+      ["result_json", "TEXT"],
+      ["progress_text", "TEXT"],
+      ["cancel_requested", "INTEGER NOT NULL DEFAULT 0"],
+      ["last_activity_at", "INTEGER"],
     ];
     for (const [col, def] of additions) {
       if (!existing.has(col)) {
         this.db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${def}`);
       }
     }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_dedup ON jobs(dedup) WHERE dedup IS NOT NULL"
+    );
   }
 
   createJob({
@@ -72,21 +183,46 @@ export class JobStore {
     resolution = "720p",
     durationS = 8,
     aspectRatio = "9:16",
-    prompt,
+    prompt = "",
     attachments = [],
+    request = null,
+    requestId = null,
     estimatedCredits = null,
+    initialState = "queued",
+    initialError = null,
   }) {
+    if (requestId !== null && requestId !== undefined && requestId !== "") {
+      if (!REQUEST_ID_RE.test(String(requestId))) {
+        throw new Error(`Invalid request_id '${requestId}': must match ${REQUEST_ID_RE}`);
+      }
+      const existing = this.db
+        .prepare("SELECT * FROM jobs WHERE dedup = ?")
+        .get(String(requestId));
+      if (existing) {
+        const existingReq = existing.request_json || "";
+        const incomingReq = request ? JSON.stringify(request) : "";
+        if (existingReq && incomingReq && existingReq !== incomingReq) {
+          throw new Error(
+            `request_id '${requestId}' already exists with different parameters (job_id=${existing.id})`
+          );
+        }
+        return hydrateJob(existing);
+      }
+    }
+
     const id = crypto.randomBytes(8).toString("hex");
     const now = Date.now();
     this.db
       .prepare(
         `INSERT INTO jobs (
           id, state, kind, model, resolution, duration_s, aspect_ratio,
-          prompt, attachments_json, estimated_credits, created_at, updated_at
-        ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          prompt, attachments_json, request_json, dedup, estimated_credits,
+          error, last_activity_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
+        initialState,
         kind,
         model,
         resolution,
@@ -94,7 +230,11 @@ export class JobStore {
         aspectRatio,
         prompt,
         JSON.stringify(attachments),
+        request ? JSON.stringify(request) : null,
+        requestId ? String(requestId) : null,
         estimatedCredits,
+        initialError,
+        now,
         now,
         now
       );
@@ -104,11 +244,16 @@ export class JobStore {
   updateJob(id, patch) {
     const allowed = new Set([
       "state",
+      "chat_url",
       "estimated_credits",
       "credits_after",
       "clip_urls_json",
       "output_paths_json",
       "preview_path",
+      "result_json",
+      "progress_text",
+      "cancel_requested",
+      "last_activity_at",
       "error",
     ]);
     const cols = [];
@@ -125,15 +270,87 @@ export class JobStore {
     return this.getJob(id);
   }
 
+  recoverInterrupted() {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE jobs
+         SET state = 'unconfirmed',
+             error = COALESCE(error, 'runner_interrupted_check_flow'),
+             updated_at = ?
+         WHERE state IN ('starting', 'sending')`
+      )
+      .run(now);
+    return Number(res.changes || 0);
+  }
+
+  failUnaffordableQueuedJobs(availableCredits, resetText = null) {
+    if (availableCredits === null || availableCredits === undefined) return [];
+    const queued = this.listByStates(["queued"]);
+    const failed = [];
+    for (const job of queued) {
+      const need = job.estimated_credits ?? 0;
+      if (need > 0 && availableCredits < need) {
+        const suffix = resetText ? ` (resets ${resetText})` : "";
+        const reason = `credits_exhausted: need ${need} Flow credits, only ${availableCredits} remaining${suffix}`;
+        this.updateJob(job.id, { state: "error", error: reason });
+        failed.push({ id: job.id, need, available: availableCredits, error: reason });
+      }
+    }
+    return failed;
+  }
+
+  requestCancel(id, { force = false } = {}) {
+    const job = this.getJob(id);
+    if (!job) throw new Error(`Job not found: ${id}`);
+    if (TERMINAL_STATES.has(job.state)) return job;
+    if (job.state === "queued") {
+      return this.updateJob(id, {
+        state: "canceled",
+        cancel_requested: 1,
+        error: "canceled_before_send",
+      });
+    }
+    if (force) {
+      return this.updateJob(id, {
+        state: "canceled",
+        cancel_requested: 1,
+        error: "force_canceled",
+      });
+    }
+    return this.updateJob(id, { cancel_requested: 1 });
+  }
+
   getJob(id) {
     const row = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
     return row ? hydrateJob(row) : null;
   }
 
-  listJobs(limit = 20) {
+  listByStates(states) {
+    const placeholders = states.map(() => "?").join(", ");
     const rows = this.db
-      .prepare("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?")
-      .all(limit);
+      .prepare(`SELECT * FROM jobs WHERE state IN (${placeholders}) ORDER BY rowid ASC`)
+      .all(...states);
+    return rows.map(hydrateJob);
+  }
+
+  queuePosition(id) {
+    const queued = this.listByStates(["queued"]);
+    const idx = queued.findIndex((j) => j.id === id);
+    return idx >= 0 ? idx + 1 : null;
+  }
+
+  listJobs(limit = 20, stateFilter = null) {
+    let rows;
+    if (stateFilter) {
+      rows = this.db
+        .prepare("SELECT * FROM jobs WHERE state = ? ORDER BY created_at DESC LIMIT ?")
+        .all(stateFilter, limit);
+    } else {
+      rows = this.db
+        .prepare("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?")
+        .all(limit);
+    }
     return rows.map(hydrateJob);
   }
 
@@ -141,10 +358,12 @@ export class JobStore {
     const rows = this.db
       .prepare("SELECT state, COUNT(*) AS count FROM jobs GROUP BY state")
       .all();
-    const counts = { total: 0 };
+    const counts = { total: 0, active: 0 };
     for (const r of rows) {
-      counts[r.state] = Number(r.count);
-      counts.total += Number(r.count);
+      const n = Number(r.count);
+      counts[r.state] = n;
+      counts.total += n;
+      if (ACTIVE_STATES.has(r.state)) counts.active += n;
     }
     return counts;
   }
@@ -165,11 +384,18 @@ function hydrateJob(row) {
     aspect_ratio: row.aspect_ratio,
     prompt: row.prompt,
     attachments: JSON.parse(row.attachments_json || "[]"),
+    request: row.request_json ? JSON.parse(row.request_json) : null,
+    request_id: row.dedup || null,
+    chat_url: row.chat_url || null,
     estimated_credits: row.estimated_credits,
     credits_after: row.credits_after ?? null,
     clip_urls: JSON.parse(row.clip_urls_json || "[]"),
     output_paths: JSON.parse(row.output_paths_json || "[]"),
     preview_path: row.preview_path,
+    result: row.result_json ? JSON.parse(row.result_json) : null,
+    progress_text: row.progress_text || null,
+    cancel_requested: Boolean(row.cancel_requested),
+    last_activity_at: row.last_activity_at ?? null,
     error: row.error,
     created_at: row.created_at,
     updated_at: row.updated_at,

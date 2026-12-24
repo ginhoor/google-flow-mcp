@@ -4,24 +4,31 @@ import path from "node:path";
 import { getConfig } from "../src/config.mjs";
 import { launchDedicatedChrome, stopDedicatedChrome } from "../src/chrome.mjs";
 import { healthCheck, inspectPage } from "../src/flow.mjs";
+import { downloadClip, getFlowCredits } from "../src/driver.mjs";
 import {
-  animateFrames,
-  downloadClip,
-  generateImage,
-  generateVideo,
-  getFlowCredits,
-} from "../src/driver.mjs";
+  cancelJob,
+  configureSettings,
+  getResultById,
+  getStatus,
+  runWorkerLoop,
+  submitOrRunJob,
+  watchJobs,
+} from "../src/worker.mjs";
 import { withPageCDP } from "../src/cdp.mjs";
-import { JobStore } from "../src/store.mjs";
+import { JobStore, readCreditsSnapshot } from "../src/store.mjs";
 import { runMcpStdio } from "../src/mcp.mjs";
 
 const cfg = getConfig();
 const [cmd = "health", ...rest] = process.argv.slice(2);
 
 function parseFlags(argv) {
-  const opts = { attachments: [] };
+  const opts = { attachments: [], positional: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (!a.startsWith("-")) {
+      opts.positional.push(a);
+      continue;
+    }
     const next = () => {
       if (i + 1 >= argv.length) throw new Error(`Missing value for ${a}`);
       return argv[++i];
@@ -68,8 +75,26 @@ function parseFlags(argv) {
       case "--max-credits":
         opts.max_credits = Number.parseInt(next(), 10);
         break;
+      case "--max-running":
+        opts.max_running = Number.parseInt(next(), 10);
+        break;
+      case "--cooldown-ms":
+        opts.cooldown_ms = Number.parseInt(next(), 10);
+        break;
       case "--timeout":
         opts.timeout_s = Number.parseInt(next(), 10);
+        break;
+      case "--wait":
+        opts.wait_seconds = Number.parseInt(next(), 10);
+        break;
+      case "--no-wait":
+        opts.wait = false;
+        break;
+      case "--all":
+        opts.wait_all = true;
+        break;
+      case "--request-id":
+        opts.request_id = next();
         break;
       case "--job-id":
         opts.job_id = next();
@@ -79,6 +104,15 @@ function parseFlags(argv) {
         break;
       case "--clip-index":
         opts.clip_index = Number.parseInt(next(), 10);
+        break;
+      case "--state":
+        opts.state = next();
+        break;
+      case "--cached":
+        opts.cached = true;
+        break;
+      case "--force":
+        opts.force = true;
         break;
       case "--focus":
         opts.focus = true;
@@ -95,6 +129,9 @@ async function main() {
     case "mcp":
       runMcpStdio(cfg);
       return;
+    case "worker":
+      await runWorkerLoop(cfg);
+      return;
     case "launch": {
       const opts = parseFlags(rest);
       console.log(
@@ -107,22 +144,85 @@ async function main() {
       return;
     }
     case "credits": {
-      console.log(JSON.stringify(await getFlowCredits(cfg), null, 2));
+      const opts = parseFlags(rest);
+      const data = opts.cached
+        ? readCreditsSnapshot(cfg) || { credits: null, source: "cache_empty" }
+        : await getFlowCredits(cfg);
+      console.log(JSON.stringify(data, null, 2));
       return;
     }
     case "video": {
       const opts = parseFlags(rest);
-      console.log(JSON.stringify(await generateVideo(cfg, opts), null, 2));
+      console.log(JSON.stringify(await submitOrRunJob(cfg, "video", opts), null, 2));
       return;
     }
     case "image": {
       const opts = parseFlags(rest);
-      console.log(JSON.stringify(await generateImage(cfg, opts), null, 2));
+      console.log(JSON.stringify(await submitOrRunJob(cfg, "image", opts), null, 2));
       return;
     }
     case "animate": {
       const opts = parseFlags(rest);
-      console.log(JSON.stringify(await animateFrames(cfg, opts), null, 2));
+      console.log(JSON.stringify(await submitOrRunJob(cfg, "animate", opts), null, 2));
+      return;
+    }
+    case "status": {
+      const opts = parseFlags(rest);
+      const jobId = opts.job_id || opts.positional[0] || null;
+      console.log(JSON.stringify(await getStatus(cfg, jobId), null, 2));
+      return;
+    }
+    case "result": {
+      const opts = parseFlags(rest);
+      const jobId = opts.job_id || opts.positional[0];
+      if (!jobId) throw new Error("Usage: google-flow-mcp result <job_id> [--wait <0..45>]");
+      console.log(
+        JSON.stringify(
+          await getResultById(cfg, jobId, { waitSeconds: opts.wait_seconds ?? 15 }),
+          null,
+          2
+        )
+      );
+      return;
+    }
+    case "watch": {
+      const opts = parseFlags(rest);
+      const ids = opts.positional.length > 0 ? opts.positional : opts.job_id ? [opts.job_id] : [];
+      if (ids.length === 0) {
+        throw new Error("Usage: google-flow-mcp watch <job_id...> [--all] [--timeout <sec>]");
+      }
+      console.log(
+        JSON.stringify(
+          await watchJobs(cfg, ids, {
+            waitAll: Boolean(opts.wait_all),
+            timeoutS: opts.timeout_s || 600,
+          }),
+          null,
+          2
+        )
+      );
+      return;
+    }
+    case "cancel": {
+      const opts = parseFlags(rest);
+      const jobId = opts.job_id || opts.positional[0];
+      if (!jobId) throw new Error("Usage: google-flow-mcp cancel <job_id> [--force]");
+      console.log(JSON.stringify(cancelJob(cfg, jobId, { force: Boolean(opts.force) }), null, 2));
+      return;
+    }
+    case "settings": {
+      const opts = parseFlags(rest);
+      console.log(
+        JSON.stringify(
+          configureSettings(cfg, {
+            max_running: opts.max_running,
+            max_credits: opts.max_credits,
+            cooldown_ms: opts.cooldown_ms,
+          }),
+          null,
+          2
+        )
+      );
       return;
     }
     case "download": {
@@ -130,7 +230,7 @@ async function main() {
       console.log(
         JSON.stringify(
           await downloadClip(cfg, {
-            jobId: opts.job_id || null,
+            jobId: opts.job_id || opts.positional[0] || null,
             clipUrl: opts.clip_url || null,
             clipIndex: opts.clip_index ?? 0,
             quality: opts.quality || "original",
@@ -153,8 +253,15 @@ async function main() {
       return;
     }
     case "jobs": {
+      const opts = parseFlags(rest);
       const store = new JobStore(cfg);
-      console.log(JSON.stringify({ summary: store.summary(), jobs: store.listJobs(20) }, null, 2));
+      console.log(
+        JSON.stringify(
+          { summary: store.summary(), jobs: store.listJobs(20, opts.state || null) },
+          null,
+          2
+        )
+      );
       store.close();
       return;
     }
@@ -184,13 +291,15 @@ async function main() {
     }
     default:
       console.error(
-        "Usage: google-flow-mcp <mcp|launch [--focus]|health|credits|video|image|animate|download|inspect|screenshot [path]|jobs|print-mcp-config|stop>"
+        "Usage: google-flow-mcp <mcp|worker|launch [--focus]|health|credits [--cached]|video|image|animate|status [job_id]|result <job_id>|watch <job_ids...> [--all]|cancel <job_id> [--force]|settings|download|inspect|screenshot [path]|jobs|print-mcp-config|stop>"
       );
       process.exitCode = 1;
   }
 }
 
 main().catch((err) => {
-  console.error(JSON.stringify({ error: err.message }, null, 2));
+  console.error(
+    JSON.stringify({ error: err.message, code: err.code || null, job_id: err.job_id || null }, null, 2)
+  );
   process.exitCode = 1;
 });

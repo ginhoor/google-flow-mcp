@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { withPageCDP } from "./cdp.mjs";
 import { isDedicatedChromeRunning, launchDedicatedChrome } from "./chrome.mjs";
-import { ensureRuntimeDirs } from "./config.mjs";
+import { detectInsufficientCreditsText, recordCredits } from "./credits.mjs";
 import { classifyFlowPage, createPreviewGrid } from "./flow.mjs";
 import { JobStore, readSettings, writeSettings } from "./store.mjs";
 
@@ -98,72 +98,17 @@ export function parseCreditsFromText(text) {
   };
 }
 
-let inProcessQueue = Promise.resolve();
-let lastSubmitAt = 0;
-
-async function enforcePacingCooldown() {
-  const minIntervalMs = Number.parseInt(process.env.GOOGLE_FLOW_COOLDOWN_MS || "2500", 10);
-  if (!Number.isFinite(minIntervalMs) || minIntervalMs <= 0) return;
-  const elapsed = Date.now() - lastSubmitAt;
-  if (lastSubmitAt > 0 && elapsed < minIntervalMs) {
-    const jitter = Math.floor(Math.random() * 800);
-    await sleep(minIntervalMs - elapsed + jitter);
+export async function waitForTextbox(cdp, timeoutMs = 12000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await cdp.evalJS(`Boolean(document.querySelector('[role="textbox"]'))`);
+    if (ok) return true;
+    await sleep(300);
   }
-  lastSubmitAt = Date.now();
+  return false;
 }
 
-function withFlowLock(cfg, fn) {
-  const run = async () => {
-    ensureRuntimeDirs(cfg);
-    const lockPath = path.join(cfg.home, "worker.lock");
-    const deadline = Date.now() + 60000;
-    let fd = null;
-    while (fd === null) {
-      try {
-        fd = fs.openSync(lockPath, "wx");
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-      } catch (err) {
-        if (err.code !== "EEXIST") throw err;
-        try {
-          const raw = fs.readFileSync(lockPath, "utf-8");
-          const info = JSON.parse(raw);
-          let alive = false;
-          if (Number.isInteger(info?.pid) && info.pid > 0) {
-            try {
-              process.kill(info.pid, 0);
-              alive = true;
-            } catch {}
-          }
-          const stat = fs.statSync(lockPath);
-          if (!alive || Date.now() - stat.mtimeMs > 10 * 60 * 1000) {
-            fs.unlinkSync(lockPath);
-            continue;
-          }
-        } catch {}
-        if (Date.now() > deadline) {
-          throw new Error("Another google-flow-mcp task is currently active; try again shortly.");
-        }
-        await sleep(400);
-      }
-    }
-    try {
-      return await fn();
-    } finally {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {}
-    }
-  };
-
-  const next = inProcessQueue.then(run, run);
-  inProcessQueue = next.catch(() => {});
-  return next;
-}
-
-async function closeAccountPopover(cdp) {
+export async function closeAccountPopover(cdp) {
   const closed = await cdp.evalJS(`(() => {
     const body = document.body?.innerText || "";
     if (!body.includes("退出所有账号") && !body.includes("Sign out of all accounts")) return false;
@@ -183,12 +128,10 @@ async function closeAccountPopover(cdp) {
     }
     return false;
   })()`);
-  if (closed) {
-    await sleep(300);
-  }
+  if (closed) await sleep(300);
 }
 
-async function dismissBlockingOverlays(cdp) {
+export async function dismissBlockingOverlays(cdp) {
   await closeAccountPopover(cdp);
   for (let i = 0; i < 3; i++) {
     const clicked = await cdp.evalJS(`(() => {
@@ -203,7 +146,7 @@ async function dismissBlockingOverlays(cdp) {
       });
       if (!btn) return null;
       const r = btn.getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: btn.innerText.trim() };
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     })()`);
     if (!clicked) break;
     await cdp.click(clicked.x, clicked.y);
@@ -211,7 +154,7 @@ async function dismissBlockingOverlays(cdp) {
   }
 }
 
-async function ensureAuthenticated(cdp) {
+export async function ensureAuthenticated(cdp) {
   const snap = await cdp.evalJS(`({
     url: location.href,
     title: document.title,
@@ -226,7 +169,7 @@ async function ensureAuthenticated(cdp) {
   return snap;
 }
 
-async function ensureProjectMediaView(cdp, cfg) {
+export async function ensureProjectReady(cdp, cfg) {
   await ensureAuthenticated(cdp);
   await dismissBlockingOverlays(cdp);
 
@@ -240,38 +183,26 @@ async function ensureProjectMediaView(cdp, cfg) {
     })()`);
     if (back) {
       await cdp.click(back.x, back.y);
-      await sleep(1200);
+      await sleep(1000);
       url = await cdp.evalJS("location.href");
     }
   }
 
-  if (/\/project\/[^/]+\/(chat|tools|trash)/.test(url)) {
-    const mediaLink = await cdp.evalJS(`(() => {
-      const a = Array.from(document.querySelectorAll('a')).find(el => /所有媒体|All media/i.test(el.innerText || ""));
-      if (!a) return null;
-      const r = a.getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
-    if (mediaLink) {
-      await cdp.click(mediaLink.x, mediaLink.y);
-      await sleep(1200);
-      url = await cdp.evalJS("location.href");
-    }
-  }
-
-  if (!/^https:\/\/flow\.google\.com\/project\/[^/?#]+$/.test(url)) {
+  let match = url.match(/^(https:\/\/flow\.google\.com\/project\/[^/?#]+)/);
+  if (!match) {
     const settings = readSettings(cfg);
     if (
       settings.defaultProjectUrl &&
       /^https:\/\/flow\.google\.com\/project\/[^/?#]+$/.test(settings.defaultProjectUrl)
     ) {
       await cdp.navigate(settings.defaultProjectUrl);
-      await sleep(2200);
+      await waitForTextbox(cdp, 10000);
       url = await cdp.evalJS("location.href");
+      match = url.match(/^(https:\/\/flow\.google\.com\/project\/[^/?#]+)/);
     }
   }
 
-  if (!/^https:\/\/flow\.google\.com\/project\/[^/?#]+$/.test(url)) {
+  if (!match) {
     await cdp.navigate(cfg.flowUrl);
     await sleep(2200);
     await ensureAuthenticated(cdp);
@@ -295,32 +226,84 @@ async function ensureProjectMediaView(cdp, cfg) {
       throw new Error("Could not find 'New project' button on Google Flow home page");
     }
     await cdp.click(newBtn.x, newBtn.y);
-    await sleep(2500);
+    await waitForTextbox(cdp, 12000);
     await dismissBlockingOverlays(cdp);
-
-    const mediaLink = await cdp.evalJS(`(() => {
-      const a = Array.from(document.querySelectorAll('a')).find(el => /所有媒体|All media/i.test(el.innerText || ""));
-      if (!a) return null;
-      const r = a.getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
-    if (mediaLink) {
-      await cdp.click(mediaLink.x, mediaLink.y);
-      await sleep(1500);
-    }
     url = await cdp.evalJS("location.href");
+    match = url.match(/^(https:\/\/flow\.google\.com\/project\/[^/?#]+)/);
   }
 
-  await dismissBlockingOverlays(cdp);
-  const projectMatch = url.match(/^(https:\/\/flow\.google\.com\/project\/[^/?#]+)/);
-  if (!projectMatch) {
-    throw new Error(`Failed to enter Google Flow project media view (current URL: ${url})`);
+  if (!match) {
+    throw new Error(`Failed to enter Google Flow project workspace (current URL: ${url})`);
   }
-  writeSettings(cfg, { defaultProjectUrl: projectMatch[1] });
-  return projectMatch[1];
+  await dismissBlockingOverlays(cdp);
+  writeSettings(cfg, { defaultProjectUrl: match[1] });
+  return match[1];
 }
 
-export async function readLiveCredits(cdp) {
+export async function openNewChat(cdp, cfg) {
+  const projectUrl = await ensureProjectReady(cdp, cfg);
+
+  // Prefer instant SPA button "发起新对话"
+  const newChatPt = await cdp.evalJS(`(() => {
+    const b = document.querySelector('button[aria-label="发起新对话"], button[aria-label*="New chat"]');
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    return r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+  })()`);
+  if (newChatPt) {
+    await cdp.click(newChatPt.x, newChatPt.y);
+    await sleep(600);
+  } else {
+    await cdp.navigate(`${projectUrl}/chat/new`);
+    await waitForTextbox(cdp, 12000);
+  }
+  await dismissBlockingOverlays(cdp);
+  if (!(await waitForTextbox(cdp, 8000))) {
+    throw new Error("Flow new chat composer textbox did not mount");
+  }
+  return projectUrl;
+}
+
+export async function openChatUrl(cdp, chatUrl) {
+  const current = await cdp.evalJS("location.href");
+  if (current === chatUrl) {
+    await dismissBlockingOverlays(cdp);
+    return;
+  }
+
+  // If on edit page, back first
+  if (/\/edit\//.test(current)) {
+    const back = await cdp.evalJS(`(() => {
+      const b = document.querySelector('button[aria-label*="返回"], button[aria-label*="Back"]');
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    if (back) {
+      await cdp.click(back.x, back.y);
+      await sleep(700);
+    }
+  }
+
+  // Prefer instant SPA sidebar click if matching chat link is visible
+  const relPath = new URL(chatUrl).pathname;
+  const linkPt = await cdp.evalJS(`(() => {
+    const a = Array.from(document.querySelectorAll('a')).find(el => el.getAttribute('href') === ${JSON.stringify(relPath)});
+    if (!a) return null;
+    const r = a.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+  })()`);
+  if (linkPt) {
+    await cdp.click(linkPt.x, linkPt.y);
+    await sleep(700);
+  } else {
+    await cdp.navigate(chatUrl);
+    await waitForTextbox(cdp, 12000);
+  }
+  await dismissBlockingOverlays(cdp);
+}
+
+export async function readLiveCredits(cdp, cfg = null) {
   const alreadyOpen = await cdp.evalJS(`(() => {
     const body = document.body?.innerText || "";
     return body.includes("退出所有账号") || body.includes("Sign out of all accounts");
@@ -344,6 +327,9 @@ export async function readLiveCredits(cdp) {
     if (parsed.credits !== null) break;
   }
   await closeAccountPopover(cdp);
+  if (cfg && parsed.credits !== null) {
+    recordCredits(cfg, parsed, "live");
+  }
   return parsed;
 }
 
@@ -352,17 +338,14 @@ export async function getFlowCredits(cfg) {
   if (!running.running) {
     await launchDedicatedChrome(cfg, { focus: false });
   }
-  return withFlowLock(cfg, async () => {
-    return withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
-      const projectUrl = await ensureProjectMediaView(cdp, cfg);
-      const info = await readLiveCredits(cdp);
-      return { project_url: projectUrl, ...info };
-    });
+  return withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
+    const projectUrl = await ensureProjectReady(cdp, cfg);
+    const info = await readLiveCredits(cdp, cfg);
+    return { project_url: projectUrl, ...info };
   });
 }
 
 async function switchDirectCommand(cdp, slashCommand) {
-  // Always remove any active command chip so we start cleanly in the exact requested direct mode
   const removeCmd = await cdp.evalJS(`(() => {
     const b = document.querySelector('button[aria-label="移除命令"], button[aria-label*="Remove command"]');
     if (!b) return null;
@@ -371,7 +354,7 @@ async function switchDirectCommand(cdp, slashCommand) {
   })()`);
   if (removeCmd) {
     await cdp.click(removeCmd.x, removeCmd.y);
-    await sleep(400);
+    await sleep(350);
   }
 
   await cdp.evalJS(`(() => {
@@ -399,7 +382,7 @@ async function switchDirectCommand(cdp, slashCommand) {
     throw new Error(`Could not find ${slashCommand} direct command in Flow slash menu`);
   }
   await cdp.click(optPt.x, optPt.y);
-  await sleep(650);
+  await sleep(600);
 }
 
 async function clearComposerAttachmentsAndText(cdp) {
@@ -465,7 +448,6 @@ async function uploadAndPickViaButton(cdp, openPickerFn, rawPath, verifyDoneFn, 
   await cdp.uploadViaFileChooser(() => cdp.click(uploadPt.x, uploadPt.y), [absPath]);
   await sleep(1500);
 
-  // Handle one-time upload rights confirmation dialog if displayed
   const agreePt = await cdp.evalJS(`(() => {
     const b = Array.from(document.querySelectorAll('button')).find(el => {
       const r = el.getBoundingClientRect();
@@ -575,7 +557,7 @@ async function attachAnimateSlot(cdp, slotLabelRegex, rawPath, { acceptUploadTer
       const re = new RegExp(${JSON.stringify(slotLabelRegex)}, "i");
       const b = Array.from(document.querySelectorAll('button')).find(el => {
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.top > 520 && re.test((el.innerText || "").trim());
+        return r.width > 0 && r.top > 500 && re.test((el.innerText || "").trim());
       });
       if (!b) return null;
       const r = b.getBoundingClientRect();
@@ -666,6 +648,7 @@ async function readSettingsCostSummary(cdp) {
       costText: costMatch ? costMatch[0] : null,
       costNum: costMatch ? Number.parseInt(costMatch[1], 10) : null,
       sliderVal: sliderVal != null ? Number(sliderVal) : null,
+      bodySnippet: body.slice(-1000),
     };
   })()`);
 }
@@ -686,9 +669,7 @@ async function configureVideoSettings(cdp, { model, aspectRatio, resolution, dur
 
   await selectModelInSettings(cdp, modelLabel);
   await clickRadioInSettings(cdp, aspectRatio === "16:9" ? "16:9" : "9:16");
-  if (resolution) {
-    await clickRadioInSettings(cdp, `^${resolution}\\b`);
-  }
+  if (resolution) await clickRadioInSettings(cdp, `^${resolution}\\b`);
   await clickRadioInSettings(cdp, `^x${count}$`);
 
   const sliderInfo = await cdp.evalJS(`(() => {
@@ -716,11 +697,8 @@ async function configureVideoSettings(cdp, { model, aspectRatio, resolution, dur
         `Number(document.querySelector('input[type="range"][aria-label="时长"], input[type="range"][aria-label*="Duration"]')?.value)`
       );
       if (curVal === sliderIndex) break;
-      if (curVal < sliderIndex) {
-        await cdp.pressKey("ArrowRight", "ArrowRight", 39);
-      } else {
-        await cdp.pressKey("ArrowLeft", "ArrowLeft", 37);
-      }
+      if (curVal < sliderIndex) await cdp.pressKey("ArrowRight", "ArrowRight", 39);
+      else await cdp.pressKey("ArrowLeft", "ArrowLeft", 37);
       await sleep(120);
     }
   }
@@ -736,6 +714,7 @@ async function configureVideoSettings(cdp, { model, aspectRatio, resolution, dur
     costText: summary.costText,
     estimatedCredits: Number.isFinite(summary.costNum) ? summary.costNum : null,
     actualDurationS: summary.sliderVal != null ? summary.sliderVal + 3 : duration,
+    insufficientBanner: detectInsufficientCreditsText(summary.bodySnippet),
   };
 }
 
@@ -753,7 +732,6 @@ async function configureImageSettings(cdp, { model, aspectRatio, resolution, thi
   await cdp.click(trigPt.x, trigPt.y);
   await sleep(600);
 
-  // Aspect ratio dropdown (button[aria-label^="宽高比"] / "Aspect ratio")
   if (aspectRatio) {
     const ratioBtn = await cdp.evalJS(`(() => {
       const b = document.querySelector('button[aria-label^="宽高比"], button[aria-label^="Aspect ratio"]');
@@ -782,9 +760,7 @@ async function configureImageSettings(cdp, { model, aspectRatio, resolution, thi
   }
 
   await selectModelInSettings(cdp, modelLabel);
-  if (resolution) {
-    await clickRadioInSettings(cdp, `^${resolution}$`);
-  }
+  if (resolution) await clickRadioInSettings(cdp, `^${resolution}$`);
   await clickRadioInSettings(cdp, `^(${thinkingLabels.zh}|${thinkingLabels.en})$`);
   await clickRadioInSettings(cdp, `^x${count}$`);
 
@@ -798,10 +774,207 @@ async function configureImageSettings(cdp, { model, aspectRatio, resolution, thi
     triggerLabel: summary.trigger,
     costText: summary.costText,
     estimatedCredits: Number.isFinite(summary.costNum) ? summary.costNum : null,
+    insufficientBanner: detectInsufficientCreditsText(summary.bodySnippet),
   };
 }
 
-async function downloadFromCurrentEditPage(cdp, cfg, { quality = "original", outputDir, filenamePrefix }) {
+/**
+ * Prepare and submit a single queued job in its own fresh isolated Flow chat (/project/<pid>/chat/new).
+ * Enforces live credit balance + max_credits BEFORE clicking Generate.
+ * Tracks `pressed` so failures after clicking Generate transition cleanly to `unconfirmed` (never double-spent).
+ */
+export async function submitJobInNewChat(cdp, cfg, job, { availableCredits, resetText, onBeforePress }) {
+  const req = job.request || {};
+  const projectUrl = await openNewChat(cdp, cfg);
+
+  const slashCmd = job.kind === "image" ? "/image" : job.kind === "animate" ? "/animate" : "/video";
+  await switchDirectCommand(cdp, slashCmd);
+  await clearComposerAttachmentsAndText(cdp);
+
+  if (job.kind === "animate") {
+    await attachAnimateSlot(cdp, "^(开始|Start)$", req.start_frame, {
+      acceptUploadTerms: req.accept_upload_terms !== false,
+    });
+    if (req.end_frame) {
+      await attachAnimateSlot(cdp, "^(结束|End)$", req.end_frame, {
+        acceptUploadTerms: req.accept_upload_terms !== false,
+      });
+    }
+  } else if (Array.isArray(req.attachments) && req.attachments.length > 0) {
+    await attachReferenceImages(cdp, req.attachments, {
+      acceptUploadTerms: req.accept_upload_terms !== false,
+    });
+  }
+
+  let conf;
+  if (job.kind === "image") {
+    conf = await configureImageSettings(cdp, {
+      model: req.model || "nano-banana-3",
+      aspectRatio: req.aspect_ratio || "9:16",
+      resolution: req.resolution || "2K",
+      thinking: req.thinking || "medium",
+      count: req.count || 1,
+    });
+  } else {
+    conf = await configureVideoSettings(cdp, {
+      model: req.model || "omni",
+      aspectRatio: req.aspect_ratio || "9:16",
+      resolution: req.resolution || "720p",
+      duration: req.duration || 8,
+      count: req.count || 1,
+    });
+  }
+
+  const liveCost = conf.estimatedCredits ?? job.estimated_credits ?? 0;
+  const maxCredits = req.max_credits ?? cfg.maxCreditsPerJob;
+
+  if (conf.insufficientBanner) {
+    const err = new Error(`credits_exhausted: ${conf.insufficientBanner}`);
+    err.code = "credits_exhausted";
+    throw err;
+  }
+  if (liveCost > maxCredits) {
+    const err = new Error(
+      `credit_cap_exceeded: Flow estimates ${liveCost} credits (> max_credits=${maxCredits})`
+    );
+    err.code = "credit_cap_exceeded";
+    throw err;
+  }
+  if (liveCost > 0 && availableCredits !== null && availableCredits !== undefined && availableCredits < liveCost) {
+    const suffix = resetText ? ` (resets ${resetText})` : "";
+    const err = new Error(
+      `credits_exhausted: need ${liveCost} Flow credits, only ${availableCredits} remaining${suffix}`
+    );
+    err.code = "credits_exhausted";
+    throw err;
+  }
+
+  if (req.prompt && String(req.prompt).trim()) {
+    await cdp.evalJS(`(() => {
+      const box = document.querySelector('[role="textbox"]');
+      box.focus();
+      document.execCommand("insertText", false, ${JSON.stringify(String(req.prompt).trim())});
+    })()`);
+    await sleep(350);
+  }
+
+  const sendState = await cdp.evalJS(`(() => {
+    const b = document.querySelector('button[aria-label="开始生成"], button[aria-label*="Generate"]');
+    const body = document.body?.innerText || "";
+    if (!b) return { missing: true, body: body.slice(-800) };
+    const r = b.getBoundingClientRect();
+    return {
+      missing: false,
+      disabled: Boolean(b.disabled || b.getAttribute("aria-disabled") === "true"),
+      x: r.x + r.width / 2,
+      y: r.y + r.height / 2,
+      body: body.slice(-800),
+    };
+  })()`);
+
+  const preSendCreditErr = detectInsufficientCreditsText(sendState.body);
+  if (preSendCreditErr) {
+    const err = new Error(`credits_exhausted: ${preSendCreditErr}`);
+    err.code = "credits_exhausted";
+    throw err;
+  }
+  if (sendState.missing || sendState.disabled) {
+    throw new Error("send_not_ready: Generate button is disabled or missing");
+  }
+
+  if (onBeforePress) {
+    await onBeforePress(conf);
+  }
+
+  // Commit point: mark pressed = true so any failure after click becomes `unconfirmed`
+  await cdp.click(sendState.x, sendState.y);
+
+  // Wait up to 12s for Flow to bind a unique /project/<pid>/chat/<uuid> URL (or show immediate credit error)
+  let chatUrl = null;
+  for (let i = 0; i < 24; i++) {
+    await sleep(500);
+    const snap = await cdp.evalJS(`({
+      url: location.href,
+      body: (document.body?.innerText || "").slice(-1000),
+    })`);
+    const creditErr = detectInsufficientCreditsText(snap.body);
+    if (creditErr) {
+      const err = new Error(`credits_exhausted: ${creditErr}`);
+      err.code = "credits_exhausted";
+      throw err;
+    }
+    if (/\/project\/[^/]+\/chat\/(?!new)[a-z0-9-]+/i.test(snap.url)) {
+      chatUrl = snap.url;
+      break;
+    }
+  }
+
+  if (!chatUrl) {
+    const err = new Error("chat_bind_unconfirmed: Generate was clicked but chat URL did not transition from /chat/new");
+    err.pressed = true;
+    throw err;
+  }
+
+  return {
+    projectUrl,
+    chatUrl,
+    conf,
+    estimatedCredits: liveCost,
+  };
+}
+
+/**
+ * Inspect an isolated running job's chat thread without waiting.
+ */
+export async function pollChatState(cdp, job) {
+  await openChatUrl(cdp, job.chat_url);
+  await ensureAuthenticated(cdp);
+
+  const req = job.request || {};
+  const count = req.count || 1;
+  const tileSelector =
+    job.kind === "image"
+      ? 'img[alt="显示用户图片的图块"], img[alt*="image tile" i]'
+      : 'img[alt="生成的视频缩略图"], img[alt*="Generated video" i]';
+
+  const snap = await cdp.evalJS(`(() => {
+    const tiles = Array.from(document.querySelectorAll(${JSON.stringify(tileSelector)}))
+      .map(img => {
+        const r = img.getBoundingClientRect();
+        return { src: img.src, x: r.x + r.width / 2, y: r.y + r.height / 2, left: r.x, w: r.width, h: r.height };
+      })
+      .filter(t => t.left > 240 && t.w > 100 && t.h > 100);
+    const fails = Array.from(document.querySelectorAll('div'))
+      .filter(d => {
+        const r = d.getBoundingClientRect();
+        const t = (d.innerText || "").trim();
+        return r.x > 240 && r.width > 100 && r.width < 520 && r.height > 80 && r.height < 420 &&
+          (/^(?:warning\\s*)?(?:失败|Failed)\\b/i.test(t) || /This result was blocked|我们将退还本次生成的费用|couldn't generate|failed to generate/i.test(t));
+      })
+      .map(d => (d.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 240));
+    const body = document.body?.innerText || "";
+    const pcts = body.match(/\\b\\d{1,3}%/g) || [];
+    return { tiles, fails, pcts, bodyTail: body.slice(-1000) };
+  })()`);
+
+  const creditBanner = detectInsufficientCreditsText(snap.bodyTail);
+  if (creditBanner) {
+    return { status: "credits_exhausted", error: `credits_exhausted: ${creditBanner}` };
+  }
+  if (snap.tiles.length >= count && snap.pcts.length === 0) {
+    return { status: "ready_to_download", tiles: snap.tiles.slice(0, count) };
+  }
+  if (snap.fails.length > 0 && snap.pcts.length === 0 && snap.tiles.length === 0) {
+    return { status: "failed", error: `Google Flow generation failed: ${snap.fails[0]}` };
+  }
+  return {
+    status: "running",
+    progressText: snap.pcts.join(",") || (snap.tiles.length > 0 ? `${snap.tiles.length}/${count}` : "running"),
+    tileCount: snap.tiles.length,
+  };
+}
+
+export async function downloadFromCurrentEditPage(cdp, cfg, { quality = "original", outputDir, filenamePrefix }) {
   const dlPt = await cdp.evalJS(`(() => {
     const b = document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]');
     if (!b) return null;
@@ -855,104 +1028,20 @@ async function downloadFromCurrentEditPage(cdp, cfg, { quality = "original", out
   };
 }
 
-async function submitAndCollectMedia(cdp, cfg, store, job, {
-  projectUrl,
-  prompt,
-  count,
-  tileAltSelector,
-  downloadQuality,
-  outputDir,
-  timeoutS,
-}) {
-  const beforeSnap = await cdp.evalJS(`(() => {
-    const srcs = Array.from(document.querySelectorAll(${JSON.stringify(tileAltSelector)}))
-      .filter(i => { const r = i.getBoundingClientRect(); return r.x > 240 && r.width > 80 && r.height > 80; })
-      .map(i => i.src);
-    const fails = Array.from(document.querySelectorAll('div'))
-      .filter(d => {
-        const r = d.getBoundingClientRect();
-        const t = (d.innerText || "").trim();
-        return r.x > 240 && r.width > 100 && r.width < 320 && r.height > 120 && r.height < 420 &&
-          (/^(?:warning\\s*)?(?:失败|Failed)\\b/i.test(t) || /This result was blocked|我们将退还本次生成的费用|couldn't generate|failed to generate/i.test(t));
-      });
-    return { srcs, failCount: fails.length };
-  })()`);
-  const beforeSet = new Set(beforeSnap?.srcs || []);
-  const beforeFailCount = beforeSnap?.failCount || 0;
-
-  if (prompt && String(prompt).trim()) {
-    await cdp.evalJS(`(() => {
-      const box = document.querySelector('[role="textbox"]');
-      box.focus();
-      document.execCommand("insertText", false, ${JSON.stringify(String(prompt).trim())});
-    })()`);
-    await sleep(400);
-  }
-
-  await enforcePacingCooldown();
-
-  const sendPt = await cdp.evalJS(`(() => {
-    const b = document.querySelector('button[aria-label="开始生成"], button[aria-label*="Generate"]');
-    if (!b || b.disabled) return null;
-    const r = b.getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  })()`);
-  if (!sendPt) {
-    throw new Error("Generate button is disabled or missing");
-  }
-
-  await cdp.click(sendPt.x, sendPt.y);
-  store.updateJob(job.id, { state: "running" });
-
-  const deadline = Date.now() + timeoutS * 1000;
-  let newTiles = [];
-  while (Date.now() < deadline) {
-    await sleep(2500);
-    await ensureAuthenticated(cdp);
-    const snap = await cdp.evalJS(`(() => {
-      const tiles = Array.from(document.querySelectorAll(${JSON.stringify(tileAltSelector)}))
-        .map(img => {
-          const r = img.getBoundingClientRect();
-          return { src: img.src, x: r.x + r.width / 2, y: r.y + r.height / 2, left: r.x, w: r.width, h: r.height };
-        })
-        .filter(t => t.left > 240 && t.w > 80 && t.h > 80);
-      const fails = Array.from(document.querySelectorAll('div'))
-        .filter(d => {
-          const r = d.getBoundingClientRect();
-          const t = (d.innerText || "").trim();
-          return r.x > 240 && r.width > 100 && r.width < 320 && r.height > 120 && r.height < 420 &&
-            (/^(?:warning\\s*)?(?:失败|Failed)\\b/i.test(t) || /This result was blocked|我们将退还本次生成的费用|couldn't generate|failed to generate/i.test(t));
-        })
-        .map(d => (d.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 220));
-      const body = document.body?.innerText || "";
-      const pcts = body.match(/\\b\\d{1,3}%/g) || [];
-      return { tiles, fails, pcts };
-    })()`);
-
-    const fresh = snap.tiles.filter((t) => !beforeSet.has(t.src));
-    if (fresh.length >= count && snap.pcts.length === 0) {
-      newTiles = fresh.slice(0, count);
-      break;
-    }
-    if (snap.fails.length > beforeFailCount && snap.pcts.length === 0 && fresh.length === 0) {
-      throw new Error(`Google Flow generation failed: ${snap.fails[0]}`);
-    }
-  }
-
-  if (newTiles.length === 0) {
-    throw new Error(`Timed out waiting for Google Flow generation (${timeoutS}s)`);
-  }
-
-  store.updateJob(job.id, { state: "downloading" });
+export async function downloadChatOutputs(cdp, cfg, job, tiles) {
+  const req = job.request || {};
+  const downloadQuality = req.download_quality || "original";
+  const outputDir = req.output_dir || cfg.downloadsDir;
 
   const downloads = [];
   const clipUrls = [];
-  for (let idx = 0; idx < newTiles.length; idx++) {
-    const targetSrc = newTiles[idx].src;
+  for (let idx = 0; idx < tiles.length; idx++) {
+    await openChatUrl(cdp, job.chat_url);
+    const targetSrc = tiles[idx].src;
     const tilePt = await cdp.evalJS(`(() => {
       const img = Array.from(document.querySelectorAll('img')).find(i => {
         const r = i.getBoundingClientRect();
-        return i.src === ${JSON.stringify(targetSrc)} && r.x > 240 && r.width > 80 && r.height > 80;
+        return i.src === ${JSON.stringify(targetSrc)} && r.x > 240 && r.width > 100 && r.height > 100;
       });
       if (!img) return null;
       const r = img.getBoundingClientRect();
@@ -986,6 +1075,7 @@ async function submitAndCollectMedia(cdp, cfg, store, job, {
     });
     downloads.push({ clip_url: editUrl, ...dl });
 
+    // Navigate back to chat thread cleanly
     const backPt = await cdp.evalJS(`(() => {
       const b = document.querySelector('button[aria-label*="返回"], button[aria-label*="Back"]');
       if (!b) return null;
@@ -994,335 +1084,11 @@ async function submitAndCollectMedia(cdp, cfg, store, job, {
     })()`);
     if (backPt) {
       await cdp.click(backPt.x, backPt.y);
-      await sleep(1200);
-    } else {
-      await cdp.navigate(projectUrl);
-      await sleep(1500);
+      await sleep(800);
     }
   }
 
-  const creditsInfo = await readLiveCredits(cdp);
-  const outputPaths = downloads.map((d) => d.path);
-  const firstPreview =
-    downloads.find((d) => d.preview?.preview_path)?.preview?.preview_path || outputPaths[0] || null;
-
-  store.updateJob(job.id, {
-    state: "done",
-    credits_after: creditsInfo.credits,
-    clip_urls_json: JSON.stringify(clipUrls),
-    output_paths_json: JSON.stringify(outputPaths),
-    preview_path: firstPreview,
-  });
-
-  return { downloads, creditsInfo };
-}
-
-export async function generateVideo(cfg, opts) {
-  const {
-    prompt,
-    attachments = [],
-    model = "omni",
-    aspect_ratio: aspectRatio = "9:16",
-    resolution = "720p",
-    duration = 8,
-    count = 1,
-    download_quality: downloadQuality = "original",
-    output_dir: outputDir = cfg.downloadsDir,
-    max_credits: maxCredits = cfg.maxCreditsPerJob,
-    timeout_s: timeoutS = 300,
-    accept_upload_terms: acceptUploadTerms = true,
-  } = opts;
-
-  if (!prompt || !String(prompt).trim()) throw new Error("prompt is required");
-  if (!["16:9", "9:16"].includes(aspectRatio)) {
-    throw new Error(`Invalid aspect_ratio: ${aspectRatio} (expected 16:9 or 9:16)`);
-  }
-  if (!["360p", "720p"].includes(resolution)) {
-    throw new Error(`Invalid resolution: ${resolution} (expected 360p or 720p)`);
-  }
-  if (![1, 2, 3, 4].includes(count)) throw new Error(`Invalid count: ${count} (expected 1..4)`);
-  durationToSliderIndex(duration);
-
-  const running = await isDedicatedChromeRunning(cfg);
-  if (!running.running) await launchDedicatedChrome(cfg, { focus: false });
-
-  return withFlowLock(cfg, async () => {
-    const store = new JobStore(cfg);
-    const job = store.createJob({
-      kind: "video",
-      model: resolveModelLabel(model),
-      resolution,
-      durationS: duration,
-      aspectRatio,
-      prompt: String(prompt).trim(),
-      attachments,
-    });
-
-    try {
-      return await withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
-        const projectUrl = await ensureProjectMediaView(cdp, cfg);
-        await switchDirectCommand(cdp, "/video");
-        await clearComposerAttachmentsAndText(cdp);
-
-        if (attachments.length > 0) {
-          await attachReferenceImages(cdp, attachments, { acceptUploadTerms });
-        }
-
-        const conf = await configureVideoSettings(cdp, {
-          model,
-          aspectRatio,
-          resolution,
-          duration,
-          count,
-        });
-
-        store.updateJob(job.id, { state: "submitting", estimated_credits: conf.estimatedCredits });
-        if (conf.estimatedCredits !== null && conf.estimatedCredits > maxCredits) {
-          throw new Error(
-            `Credit safety guard: Flow estimates ${conf.estimatedCredits} credits (> max_credits=${maxCredits}).`
-          );
-        }
-
-        const { downloads, creditsInfo } = await submitAndCollectMedia(cdp, cfg, store, job, {
-          projectUrl,
-          prompt,
-          count,
-          tileAltSelector: 'img[alt="生成的视频缩略图"], img[alt*="Generated video" i]',
-          downloadQuality,
-          outputDir,
-          timeoutS,
-        });
-
-        return {
-          job_id: job.id,
-          kind: "video",
-          state: "done",
-          project_url: projectUrl,
-          model: conf.modelLabel,
-          trigger: conf.triggerLabel,
-          aspect_ratio: aspectRatio,
-          resolution,
-          duration_s: conf.actualDurationS,
-          count: downloads.length,
-          estimated_credits: conf.estimatedCredits,
-          credits_after: creditsInfo.credits,
-          reset_text: creditsInfo.reset_text,
-          downloads,
-        };
-      });
-    } catch (err) {
-      store.updateJob(job.id, { state: err.authState ? "blocked" : "failed", error: err.message });
-      throw err;
-    } finally {
-      store.close();
-    }
-  });
-}
-
-export async function generateImage(cfg, opts) {
-  const {
-    prompt,
-    attachments = [],
-    model = "nano-banana-3",
-    aspect_ratio: aspectRatio = "9:16",
-    resolution = "2K",
-    thinking = "medium",
-    count = 1,
-    download_quality: downloadQuality = "original",
-    output_dir: outputDir = cfg.downloadsDir,
-    max_credits: maxCredits = cfg.maxCreditsPerJob,
-    timeout_s: timeoutS = 180,
-    accept_upload_terms: acceptUploadTerms = true,
-  } = opts;
-
-  if (!prompt || !String(prompt).trim()) throw new Error("prompt is required");
-  if (!["1K", "2K"].includes(resolution)) {
-    throw new Error(`Invalid image resolution: ${resolution} (expected 1K or 2K; use download_quality=4k/8k to upscale)`);
-  }
-  if (![1, 2, 3, 4].includes(count)) throw new Error(`Invalid count: ${count} (expected 1..4)`);
-
-  const running = await isDedicatedChromeRunning(cfg);
-  if (!running.running) await launchDedicatedChrome(cfg, { focus: false });
-
-  return withFlowLock(cfg, async () => {
-    const store = new JobStore(cfg);
-    const job = store.createJob({
-      kind: "image",
-      model: resolveImageModelLabel(model),
-      resolution,
-      durationS: null,
-      aspectRatio,
-      prompt: String(prompt).trim(),
-      attachments,
-    });
-
-    try {
-      return await withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
-        const projectUrl = await ensureProjectMediaView(cdp, cfg);
-        await switchDirectCommand(cdp, "/image");
-        await clearComposerAttachmentsAndText(cdp);
-
-        if (attachments.length > 0) {
-          await attachReferenceImages(cdp, attachments, { acceptUploadTerms });
-        }
-
-        const conf = await configureImageSettings(cdp, {
-          model,
-          aspectRatio,
-          resolution,
-          thinking,
-          count,
-        });
-
-        store.updateJob(job.id, { state: "submitting", estimated_credits: conf.estimatedCredits });
-        if (conf.estimatedCredits !== null && conf.estimatedCredits > maxCredits) {
-          throw new Error(
-            `Credit safety guard: Flow estimates ${conf.estimatedCredits} credits (> max_credits=${maxCredits}).`
-          );
-        }
-
-        const { downloads, creditsInfo } = await submitAndCollectMedia(cdp, cfg, store, job, {
-          projectUrl,
-          prompt,
-          count,
-          tileAltSelector: 'img[alt="显示用户图片的图块"], img[alt*="image tile" i]',
-          downloadQuality,
-          outputDir,
-          timeoutS,
-        });
-
-        return {
-          job_id: job.id,
-          kind: "image",
-          state: "done",
-          project_url: projectUrl,
-          model: conf.modelLabel,
-          trigger: conf.triggerLabel,
-          aspect_ratio: aspectRatio,
-          resolution,
-          thinking,
-          count: downloads.length,
-          estimated_credits: conf.estimatedCredits,
-          credits_after: creditsInfo.credits,
-          reset_text: creditsInfo.reset_text,
-          downloads,
-        };
-      });
-    } catch (err) {
-      store.updateJob(job.id, { state: err.authState ? "blocked" : "failed", error: err.message });
-      throw err;
-    } finally {
-      store.close();
-    }
-  });
-}
-
-export async function animateFrames(cfg, opts) {
-  const {
-    start_frame: startFrame,
-    end_frame: endFrame = null,
-    prompt = "Smooth natural cinematic motion transitioning cleanly between frames.",
-    model = "omni",
-    aspect_ratio: aspectRatio = "9:16",
-    resolution = "720p",
-    duration = 8,
-    count = 1,
-    download_quality: downloadQuality = "original",
-    output_dir: outputDir = cfg.downloadsDir,
-    max_credits: maxCredits = cfg.maxCreditsPerJob,
-    timeout_s: timeoutS = 300,
-    accept_upload_terms: acceptUploadTerms = true,
-  } = opts;
-
-  if (!startFrame) throw new Error("start_frame is required");
-  if (!["16:9", "9:16"].includes(aspectRatio)) {
-    throw new Error(`Invalid aspect_ratio: ${aspectRatio} (expected 16:9 or 9:16)`);
-  }
-  if (!["360p", "720p"].includes(resolution)) {
-    throw new Error(`Invalid resolution: ${resolution} (expected 360p or 720p)`);
-  }
-  if (![1, 2, 3, 4].includes(count)) throw new Error(`Invalid count: ${count} (expected 1..4)`);
-  durationToSliderIndex(duration);
-
-  const running = await isDedicatedChromeRunning(cfg);
-  if (!running.running) await launchDedicatedChrome(cfg, { focus: false });
-
-  const frameList = endFrame ? [startFrame, endFrame] : [startFrame];
-
-  return withFlowLock(cfg, async () => {
-    const store = new JobStore(cfg);
-    const job = store.createJob({
-      kind: "animate",
-      model: resolveModelLabel(model),
-      resolution,
-      durationS: duration,
-      aspectRatio,
-      prompt: String(prompt || "").trim(),
-      attachments: frameList,
-    });
-
-    try {
-      return await withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
-        const projectUrl = await ensureProjectMediaView(cdp, cfg);
-        await switchDirectCommand(cdp, "/animate");
-        await clearComposerAttachmentsAndText(cdp);
-
-        await attachAnimateSlot(cdp, "^(开始|Start)$", startFrame, { acceptUploadTerms });
-        if (endFrame) {
-          await attachAnimateSlot(cdp, "^(结束|End)$", endFrame, { acceptUploadTerms });
-        }
-
-        const conf = await configureVideoSettings(cdp, {
-          model,
-          aspectRatio,
-          resolution,
-          duration,
-          count,
-        });
-
-        store.updateJob(job.id, { state: "submitting", estimated_credits: conf.estimatedCredits });
-        if (conf.estimatedCredits !== null && conf.estimatedCredits > maxCredits) {
-          throw new Error(
-            `Credit safety guard: Flow estimates ${conf.estimatedCredits} credits (> max_credits=${maxCredits}).`
-          );
-        }
-
-        const { downloads, creditsInfo } = await submitAndCollectMedia(cdp, cfg, store, job, {
-          projectUrl,
-          prompt,
-          count,
-          tileAltSelector: 'img[alt="生成的视频缩略图"], img[alt*="Generated video" i]',
-          downloadQuality,
-          outputDir,
-          timeoutS,
-        });
-
-        return {
-          job_id: job.id,
-          kind: "animate",
-          state: "done",
-          project_url: projectUrl,
-          model: conf.modelLabel,
-          trigger: conf.triggerLabel,
-          start_frame: path.resolve(startFrame),
-          end_frame: endFrame ? path.resolve(endFrame) : null,
-          aspect_ratio: aspectRatio,
-          resolution,
-          duration_s: conf.actualDurationS,
-          count: downloads.length,
-          estimated_credits: conf.estimatedCredits,
-          credits_after: creditsInfo.credits,
-          reset_text: creditsInfo.reset_text,
-          downloads,
-        };
-      });
-    } catch (err) {
-      store.updateJob(job.id, { state: err.authState ? "blocked" : "failed", error: err.message });
-      throw err;
-    } finally {
-      store.close();
-    }
-  });
+  return { downloads, clipUrls };
 }
 
 export async function downloadClip(
@@ -1346,28 +1112,26 @@ export async function downloadClip(
     await launchDedicatedChrome(cfg, { focus: false });
   }
 
-  return withFlowLock(cfg, async () => {
-    return withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
-      await cdp.navigate(targetUrl);
-      for (let w = 0; w < 20; w++) {
-        await sleep(500);
-        const ready = await cdp.evalJS(
-          `Boolean(document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]'))`
-        );
-        if (ready) break;
-      }
-      await ensureAuthenticated(cdp);
+  return withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
+    await cdp.navigate(targetUrl);
+    for (let w = 0; w < 20; w++) {
+      await sleep(500);
+      const ready = await cdp.evalJS(
+        `Boolean(document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]'))`
+      );
+      if (ready) break;
+    }
+    await ensureAuthenticated(cdp);
 
-      const dl = await downloadFromCurrentEditPage(cdp, cfg, {
-        quality,
-        outputDir,
-        filenamePrefix: `flow_export_${quality}`,
-      });
-      return {
-        clip_url: targetUrl,
-        quality,
-        ...dl,
-      };
+    const dl = await downloadFromCurrentEditPage(cdp, cfg, {
+      quality,
+      outputDir,
+      filenamePrefix: `flow_export_${quality}`,
     });
+    return {
+      clip_url: targetUrl,
+      quality,
+      ...dl,
+    };
   });
 }

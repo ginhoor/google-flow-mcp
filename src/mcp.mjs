@@ -2,25 +2,26 @@ import readline from "node:readline";
 import { getConfig } from "./config.mjs";
 import { launchDedicatedChrome, stopDedicatedChrome } from "./chrome.mjs";
 import { healthCheck, inspectPage } from "./flow.mjs";
+import { downloadClip, getFlowCredits } from "./driver.mjs";
 import {
-  animateFrames,
-  downloadClip,
-  generateImage,
-  generateVideo,
-  getFlowCredits,
-} from "./driver.mjs";
-import { JobStore } from "./store.mjs";
+  cancelJob,
+  configureSettings,
+  getResultById,
+  getStatus,
+  submitOrRunJob,
+} from "./worker.mjs";
+import { JobStore, readCreditsSnapshot } from "./store.mjs";
 
 export const SERVER_INFO = {
   name: "google-flow-mcp",
-  version: "0.3.0",
+  version: "0.4.0",
 };
 
 export const TOOLS = [
   {
     name: "flow_health",
     description:
-      "Check the isolated Google Flow Chrome --app background worker (CDP reachability, login/blocker state, and local SQLite queue summary).",
+      "Check the isolated Google Flow Chrome --app background worker (CDP reachability, login/blocker state, cached Flow credits & exhaustion status, concurrency limit, and SQLite queue summary).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -30,10 +31,16 @@ export const TOOLS = [
   {
     name: "flow_credits",
     description:
-      "Read the live Google Flow credit balance, monthly reset timestamp, and subscription tier from the isolated Flow workspace without affecting Gemini App or Antigravity quotas.",
+      "Read Google Flow credit balance, monthly reset timestamp, and subscription tier (refresh=true fetches live from the isolated Flow window and updates credits.json).",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        refresh: {
+          type: "boolean",
+          default: true,
+          description: "If true, read live balance from Flow UI; if false, return cached credits.json.",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -56,7 +63,7 @@ export const TOOLS = [
   {
     name: "flow_generate_video",
     description:
-      "Generate video in Google Flow direct /video mode (skipping the Flow agent) using Google Flow credits, with silent background reference-image upload, credit safety guard, MP4 download, and 2x2 keyframe preview.",
+      "Generate video in Google Flow direct /video mode (skipping the Flow agent) with real-time credit fail-fast monitoring and bounded parallel chat concurrency. Pass wait=false for non-blocking parallel dispatch + watch_command.",
     inputSchema: {
       type: "object",
       properties: {
@@ -90,6 +97,15 @@ export const TOOLS = [
         output_dir: { type: "string", description: "Optional local output directory." },
         max_credits: { type: "integer", minimum: 0, maximum: 1000, default: 100 },
         timeout_s: { type: "integer", minimum: 30, maximum: 600, default: 300 },
+        wait: {
+          type: "boolean",
+          default: true,
+          description: "Wait for completion (true, default) or return queued job_id + watch_command immediately for parallel batching (false).",
+        },
+        request_id: {
+          type: "string",
+          description: "Optional idempotency key (^[a-zA-Z0-9._:-]{1,120}$) to prevent duplicate submissions.",
+        },
       },
       required: ["prompt"],
       additionalProperties: false,
@@ -98,7 +114,7 @@ export const TOOLS = [
   {
     name: "flow_generate_image",
     description:
-      "Generate images in Google Flow direct /image mode (Nano Banana 3 / 2.1 / 2 Lite, 0 credits on Ultra, supports 1K/2K base and 4K/8K upscale download).",
+      "Generate images in Google Flow direct /image mode (Nano Banana 3 / 2.1 / 2 Lite, 0 credits on Ultra, supports 1K/2K base and 4K/8K upscale download). Supports wait=false for parallel batching.",
     inputSchema: {
       type: "object",
       properties: {
@@ -119,12 +135,7 @@ export const TOOLS = [
           description: "Any Flow image aspect ratio: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 4:5, 5:4, 21:9, 4:1, 8:1, 1:4, 1:8.",
         },
         resolution: { type: "string", enum: ["1K", "2K"], default: "2K" },
-        thinking: {
-          type: "string",
-          enum: ["low", "medium", "high"],
-          default: "medium",
-          description: "Reasoning depth for Nano Banana 3 (low / medium / high).",
-        },
+        thinking: { type: "string", enum: ["low", "medium", "high"], default: "medium" },
         count: { type: "integer", minimum: 1, maximum: 4, default: 1 },
         download_quality: {
           type: "string",
@@ -134,6 +145,8 @@ export const TOOLS = [
         output_dir: { type: "string" },
         max_credits: { type: "integer", minimum: 0, maximum: 1000, default: 100 },
         timeout_s: { type: "integer", minimum: 30, maximum: 300, default: 180 },
+        wait: { type: "boolean", default: true },
+        request_id: { type: "string" },
       },
       required: ["prompt"],
       additionalProperties: false,
@@ -142,16 +155,13 @@ export const TOOLS = [
   {
     name: "flow_animate_frames",
     description:
-      "Generate start-frame (and optional end-frame) animated video in Google Flow direct /animate mode.",
+      "Generate start-frame (and optional end-frame) animated video in Google Flow direct /animate mode. Supports wait=false for parallel batching.",
     inputSchema: {
       type: "object",
       properties: {
         start_frame: { type: "string", description: "Local path to the start frame image (required)." },
         end_frame: { type: "string", description: "Optional local path to the end frame image." },
-        prompt: {
-          type: "string",
-          description: "Optional motion prompt describing the camera or subject transition.",
-        },
+        prompt: { type: "string", description: "Optional motion prompt." },
         model: { type: "string", enum: ["omni", "veo-lite", "veo-lite-lp"], default: "omni" },
         aspect_ratio: { type: "string", enum: ["9:16", "16:9"], default: "9:16" },
         resolution: { type: "string", enum: ["360p", "720p"], default: "720p" },
@@ -165,8 +175,64 @@ export const TOOLS = [
         output_dir: { type: "string" },
         max_credits: { type: "integer", minimum: 0, maximum: 1000, default: 100 },
         timeout_s: { type: "integer", minimum: 30, maximum: 600, default: 300 },
+        wait: { type: "boolean", default: true },
+        request_id: { type: "string" },
       },
       required: ["start_frame"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "flow_status",
+    description:
+      "Inspect the background worker scheduler, active parallel jobs, queue depth, live credit cache, or a specific job_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Optional job ID to inspect." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "flow_result_by_id",
+    description:
+      "Fetch the result/downloads of an async job (optionally waiting 0..45 seconds, short-circuiting on terminal state or blocker).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string" },
+        wait_seconds: { type: "integer", minimum: 0, maximum: 45, default: 15 },
+      },
+      required: ["job_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "flow_cancel_job",
+    description:
+      "Cancel a queued job immediately (0 credits spent) or request cancellation of a running job (pass force=true to immediately clear a stuck slot).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string" },
+        force: { type: "boolean", default: false },
+      },
+      required: ["job_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "flow_settings",
+    description:
+      "Read or update runtime concurrency (max_running 1..5), default max_credits cap, and pacing cooldown_ms.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        max_running: { type: "integer", minimum: 1, maximum: 5 },
+        max_credits: { type: "integer", minimum: 0, maximum: 10000 },
+        cooldown_ms: { type: "integer", minimum: 0, maximum: 60000 },
+      },
       additionalProperties: false,
     },
   },
@@ -177,8 +243,8 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        job_id: { type: "string", description: "Job ID returned by flow_generate_video / flow_generate_image / flow_animate_frames." },
-        clip_url: { type: "string", description: "Direct Flow edit URL (/project/<pid>/edit/<cid>)." },
+        job_id: { type: "string" },
+        clip_url: { type: "string" },
         clip_index: { type: "integer", minimum: 0, default: 0 },
         quality: {
           type: "string",
@@ -197,6 +263,10 @@ export const TOOLS = [
       type: "object",
       properties: {
         limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+        state: {
+          type: "string",
+          enum: ["queued", "starting", "sending", "running", "downloading", "done", "error", "canceled", "unconfirmed"],
+        },
       },
       additionalProperties: false,
     },
@@ -233,6 +303,8 @@ export async function handleRpcRequest(req, cfg = getConfig()) {
         protocolVersion: params.protocolVersion || "2024-11-05",
         capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
+        instructions:
+          "Google Flow MCP runs a bounded parallel scheduler (max_running=1..5) with real-time credit fail-fast monitoring. For parallel batches, pass wait=false and arm zero-token `google-flow-mcp watch <job_ids...>` in the shell, then read results with flow_result_by_id. Never resend an `unconfirmed` job automatically.",
       },
     };
   }
@@ -259,19 +331,37 @@ export async function handleRpcRequest(req, cfg = getConfig()) {
           payload = await healthCheck(cfg);
           break;
         case "flow_credits":
-          payload = await getFlowCredits(cfg);
+          if (args.refresh === false) {
+            payload = readCreditsSnapshot(cfg) || { credits: null, source: "cache_empty" };
+          } else {
+            payload = await getFlowCredits(cfg);
+          }
           break;
         case "flow_launch":
           payload = await launchDedicatedChrome(cfg, { focus: Boolean(args.focus) });
           break;
         case "flow_generate_video":
-          payload = await generateVideo(cfg, args);
+          payload = await submitOrRunJob(cfg, "video", args);
           break;
         case "flow_generate_image":
-          payload = await generateImage(cfg, args);
+          payload = await submitOrRunJob(cfg, "image", args);
           break;
         case "flow_animate_frames":
-          payload = await animateFrames(cfg, args);
+          payload = await submitOrRunJob(cfg, "animate", args);
+          break;
+        case "flow_status":
+          payload = await getStatus(cfg, args.job_id || null);
+          break;
+        case "flow_result_by_id":
+          payload = await getResultById(cfg, args.job_id, {
+            waitSeconds: args.wait_seconds ?? 15,
+          });
+          break;
+        case "flow_cancel_job":
+          payload = cancelJob(cfg, args.job_id, { force: Boolean(args.force) });
+          break;
+        case "flow_settings":
+          payload = configureSettings(cfg, args);
           break;
         case "flow_download_clip":
           payload = await downloadClip(cfg, {
@@ -288,7 +378,7 @@ export async function handleRpcRequest(req, cfg = getConfig()) {
         case "flow_list_jobs": {
           const store = new JobStore(cfg);
           const limit = Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), 100) : 20;
-          payload = { jobs: store.listJobs(limit), summary: store.summary() };
+          payload = { jobs: store.listJobs(limit, args.state || null), summary: store.summary() };
           store.close();
           break;
         }
@@ -315,7 +405,20 @@ export async function handleRpcRequest(req, cfg = getConfig()) {
         id,
         result: {
           isError: true,
-          content: [{ type: "text", text: JSON.stringify({ error: err.message }, null, 2) }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  error: err.message,
+                  code: err.code || null,
+                  job_id: err.job_id || err.job?.job_id || null,
+                },
+                null,
+                2
+              ),
+            },
+          ],
         },
       };
     }

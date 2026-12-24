@@ -5,7 +5,13 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { getBrowserVersion, listTargets, pickFlowTarget, withPageCDP } from "./cdp.mjs";
 import { isDedicatedChromeRunning } from "./chrome.mjs";
-import { JobStore } from "./store.mjs";
+import { creditsExhaustionSummary } from "./credits.mjs";
+import {
+  JobStore,
+  getEffectiveSettings,
+  readCreditsSnapshot,
+  readReadySnapshot,
+} from "./store.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -113,6 +119,10 @@ export async function healthCheck(cfg) {
   const store = new JobStore(cfg);
   const queue = store.summary();
   store.close();
+  const settings = getEffectiveSettings(cfg);
+  const creditsSnap = readCreditsSnapshot(cfg);
+  const exhaust = creditsExhaustionSummary(creditsSnap);
+  const readySnap = readReadySnapshot(cfg);
 
   const status = await isDedicatedChromeRunning(cfg);
   if (!status.running) {
@@ -125,6 +135,12 @@ export async function healthCheck(cfg) {
       blocked: true,
       action_required:
         "请运行 flow_launch（或双击 /Applications/Google Flow Worker.app）启动独立 Google Flow Chrome 窗口。",
+      max_running: settings.max_running,
+      credits: creditsSnap?.credits ?? null,
+      credits_reset_text: creditsSnap?.reset_text ?? null,
+      credits_fetched_at_iso: creditsSnap?.fetched_at_iso ?? null,
+      ...exhaust,
+      worker_state: readySnap?.state || "idle",
       queue,
     };
   }
@@ -166,7 +182,7 @@ export async function healthCheck(cfg) {
   const credits = extractCreditCandidates(snapshot?.creditTexts || []);
 
   return {
-    ok: !classified.blocked,
+    ok: !classified.blocked && !exhaust.credits_exhausted,
     chrome_running: true,
     browser: version.Browser,
     cdp_base_url: cfg.cdpBaseUrl,
@@ -176,6 +192,13 @@ export async function healthCheck(cfg) {
     ready_state: snapshot?.readyState || null,
     visibility_state: snapshot?.visibilityState || null,
     ...classified,
+    max_running: settings.max_running,
+    credits: creditsSnap?.credits ?? null,
+    credits_reset_text: creditsSnap?.reset_text ?? null,
+    credits_fetched_at_iso: creditsSnap?.fetched_at_iso ?? null,
+    plan_tier: creditsSnap?.plan_tier ?? null,
+    ...exhaust,
+    worker_state: readySnap?.state || "idle",
     credit_candidates: credits,
     queue,
   };
