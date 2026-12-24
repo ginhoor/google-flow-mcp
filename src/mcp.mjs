@@ -14,7 +14,7 @@ import { JobStore, readCreditsSnapshot } from "./store.mjs";
 
 export const SERVER_INFO = {
   name: "google-flow-mcp",
-  version: "0.4.0",
+  version: "0.4.1",
 };
 
 export const TOOLS = [

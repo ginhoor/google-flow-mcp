@@ -923,6 +923,36 @@ export async function submitJobInNewChat(cdp, cfg, job, { availableCredits, rese
   };
 }
 
+export function buildEditUrlFromTile(chatUrl, tileId) {
+  if (!chatUrl || !tileId) return null;
+  const cleaned = String(tileId).trim();
+  if (!cleaned) return null;
+  const m = String(chatUrl).match(/^(https?:\/\/[^/]+\/project\/[^/?#]+)/i);
+  if (!m) return null;
+  return `${m[1]}/edit/${encodeURIComponent(cleaned)}`;
+}
+
+/**
+ * Filter leaf UI text candidates from reply/gallery regions to keep only standalone
+ * generation-progress badges (e.g. "42%", "生成中 67%"), ignoring percentages embedded
+ * inside user prompt bubbles (e.g. "85% opacity", "100% cotton").
+ */
+export function extractStandaloneProgressPercents(candidates) {
+  if (!Array.isArray(candidates)) return [];
+  const out = [];
+  for (const raw of candidates) {
+    const cleaned = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!cleaned || cleaned.length > 24) continue;
+    const m = cleaned.match(/^(?:(?:生成中|排队中|Generating|Queued)\s*)?(\d{1,3}%)$/i);
+    if (!m) continue;
+    const pctNum = Number.parseInt(m[1], 10);
+    if (Number.isInteger(pctNum) && pctNum >= 0 && pctNum <= 100) {
+      out.push(m[1]);
+    }
+  }
+  return out;
+}
+
 /**
  * Inspect an isolated running job's chat thread without waiting.
  */
@@ -941,10 +971,39 @@ export async function pollChatState(cdp, job) {
     const tiles = Array.from(document.querySelectorAll(${JSON.stringify(tileSelector)}))
       .map(img => {
         const r = img.getBoundingClientRect();
-        return { src: img.src, x: r.x + r.width / 2, y: r.y + r.height / 2, left: r.x, w: r.width, h: r.height };
+        const card = img.closest('[data-tile-id]');
+        const tileId = card ? card.getAttribute('data-tile-id') : null;
+        return { src: img.src, tileId, x: r.x + r.width / 2, y: r.y + r.height / 2, left: r.x, w: r.width, h: r.height };
       })
       .filter(t => t.left > 240 && t.w > 100 && t.h > 100);
-    const fails = Array.from(document.querySelectorAll('div'))
+    const replyRoots = Array.from(
+      document.querySelectorAll('.agent-reply, flow-chat-media-gallery, [role="progressbar"]')
+    );
+    const searchRoots = replyRoots.length > 0 ? replyRoots : [];
+    const pctCandidates = [];
+    const seenEls = new Set();
+    for (const root of searchRoots) {
+      if (root.getAttribute && root.getAttribute('role') === 'progressbar') {
+        const val = root.getAttribute('aria-valuenow');
+        if (val !== null && val !== '') {
+          const n = Number.parseInt(val, 10);
+          if (Number.isInteger(n) && n >= 0 && n < 100) pctCandidates.push(n + '%');
+        }
+      }
+      const leaves = root.querySelectorAll ? Array.from(root.querySelectorAll('*')) : [];
+      for (const el of leaves) {
+        if (seenEls.has(el)) continue;
+        seenEls.add(el);
+        if (el.children && el.children.length > 0) continue;
+        const r = el.getBoundingClientRect();
+        if (r.x <= 240 || r.width <= 0 || r.height <= 0) continue;
+        const t = (el.textContent || "").replace(/\\s+/g, " ").trim();
+        if (t && t.length <= 24 && t.includes('%')) {
+          pctCandidates.push(t);
+        }
+      }
+    }
+    const fails = Array.from(document.querySelectorAll('.agent-reply div, flow-chat-media-gallery div, .cdk-overlay-container div'))
       .filter(d => {
         const r = d.getBoundingClientRect();
         const t = (d.innerText || "").trim();
@@ -952,24 +1011,30 @@ export async function pollChatState(cdp, job) {
           (/^(?:warning\\s*)?(?:失败|Failed)\\b/i.test(t) || /This result was blocked|我们将退还本次生成的费用|couldn't generate|failed to generate/i.test(t));
       })
       .map(d => (d.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 240));
-    const body = document.body?.innerText || "";
-    const pcts = body.match(/\\b\\d{1,3}%/g) || [];
-    return { tiles, fails, pcts, bodyTail: body.slice(-1000) };
+    const replyAndOverlayText = Array.from(
+      document.querySelectorAll('.agent-reply, .cdk-overlay-container, [role="alert"], [role="status"]')
+    )
+      .map(el => (el.innerText || "").trim())
+      .filter(Boolean)
+      .join("\\n")
+      .slice(-1500);
+    return { tiles, fails, pctCandidates, replyAndOverlayText };
   })()`);
 
-  const creditBanner = detectInsufficientCreditsText(snap.bodyTail);
+  const pcts = extractStandaloneProgressPercents(snap.pctCandidates);
+  const creditBanner = detectInsufficientCreditsText(snap.replyAndOverlayText || "");
   if (creditBanner) {
     return { status: "credits_exhausted", error: `credits_exhausted: ${creditBanner}` };
   }
-  if (snap.tiles.length >= count && snap.pcts.length === 0) {
+  if (snap.tiles.length >= count && pcts.length === 0) {
     return { status: "ready_to_download", tiles: snap.tiles.slice(0, count) };
   }
-  if (snap.fails.length > 0 && snap.pcts.length === 0 && snap.tiles.length === 0) {
+  if (snap.fails.length > 0 && pcts.length === 0 && snap.tiles.length === 0) {
     return { status: "failed", error: `Google Flow generation failed: ${snap.fails[0]}` };
   }
   return {
     status: "running",
-    progressText: snap.pcts.join(",") || (snap.tiles.length > 0 ? `${snap.tiles.length}/${count}` : "running"),
+    progressText: pcts.join(",") || (snap.tiles.length > 0 ? `${snap.tiles.length}/${count}` : "running"),
     tileCount: snap.tiles.length,
   };
 }
@@ -1036,33 +1101,78 @@ export async function downloadChatOutputs(cdp, cfg, job, tiles) {
   const downloads = [];
   const clipUrls = [];
   for (let idx = 0; idx < tiles.length; idx++) {
-    await openChatUrl(cdp, job.chat_url);
-    const targetSrc = tiles[idx].src;
-    const tilePt = await cdp.evalJS(`(() => {
-      const img = Array.from(document.querySelectorAll('img')).find(i => {
-        const r = i.getBoundingClientRect();
-        return i.src === ${JSON.stringify(targetSrc)} && r.x > 240 && r.width > 100 && r.height > 100;
-      });
-      if (!img) return null;
-      const r = img.getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
-    if (!tilePt) continue;
-
-    await cdp.click(tilePt.x, tilePt.y);
+    let tileId = tiles[idx].tileId || null;
+    let tilePt = null;
+    if (!tileId) {
+      await openChatUrl(cdp, job.chat_url);
+      const targetSrc = tiles[idx].src;
+      const found = await cdp.evalJS(`(() => {
+        const img = Array.from(document.querySelectorAll('img')).find(i => {
+          const r = i.getBoundingClientRect();
+          return i.src === ${JSON.stringify(targetSrc)} && r.x > 240 && r.width > 100 && r.height > 100;
+        });
+        if (!img) return null;
+        const card = img.closest('[data-tile-id]');
+        const r = img.getBoundingClientRect();
+        return {
+          tileId: card ? card.getAttribute('data-tile-id') : null,
+          x: r.x + r.width / 2,
+          y: r.y + r.height / 2,
+        };
+      })()`);
+      if (!found) continue;
+      tileId = found.tileId || null;
+      tilePt = found;
+    }
 
     let editUrl = null;
-    for (let w = 0; w < 20; w++) {
-      await sleep(500);
-      const cur = await cdp.evalJS(`({
-        url: location.href,
-        hasDl: Boolean(document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]')),
-      })`);
-      if (cur.url.includes("/edit/") && cur.hasDl) {
-        editUrl = cur.url;
-        break;
+    const directEditUrl = buildEditUrlFromTile(job.chat_url, tileId);
+    if (directEditUrl) {
+      await cdp.navigate(directEditUrl);
+      for (let w = 0; w < 30; w++) {
+        await sleep(500);
+        const cur = await cdp.evalJS(`({
+          url: location.href,
+          hasDl: Boolean(document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]')),
+        })`);
+        if (cur.url.includes("/edit/") && cur.hasDl) {
+          editUrl = cur.url;
+          break;
+        }
       }
     }
+
+    // Fallback: click tile in chat view if direct /edit/<data-tile-id> was unavailable.
+    if (!editUrl) {
+      await openChatUrl(cdp, job.chat_url);
+      if (!tilePt) {
+        const targetSrc = tiles[idx].src;
+        tilePt = await cdp.evalJS(`(() => {
+          const img = Array.from(document.querySelectorAll('img')).find(i => {
+            const r = i.getBoundingClientRect();
+            return i.src === ${JSON.stringify(targetSrc)} && r.x > 240 && r.width > 100 && r.height > 100;
+          });
+          if (!img) return null;
+          const r = img.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        })()`);
+      }
+      if (tilePt) {
+        await cdp.click(tilePt.x, tilePt.y);
+        for (let w = 0; w < 20; w++) {
+          await sleep(500);
+          const cur = await cdp.evalJS(`({
+            url: location.href,
+            hasDl: Boolean(document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]')),
+          })`);
+          if (cur.url.includes("/edit/") && cur.hasDl) {
+            editUrl = cur.url;
+            break;
+          }
+        }
+      }
+    }
+
     if (!editUrl) {
       throw new Error(`Media edit page did not load after clicking tile ${idx + 1}`);
     }
@@ -1075,16 +1185,9 @@ export async function downloadChatOutputs(cdp, cfg, job, tiles) {
     });
     downloads.push({ clip_url: editUrl, ...dl });
 
-    // Navigate back to chat thread cleanly
-    const backPt = await cdp.evalJS(`(() => {
-      const b = document.querySelector('button[aria-label*="返回"], button[aria-label*="Back"]');
-      if (!b) return null;
-      const r = b.getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
-    if (backPt) {
-      await cdp.click(backPt.x, backPt.y);
-      await sleep(800);
+    // Navigate back to chat thread cleanly if more tiles remain
+    if (idx + 1 < tiles.length) {
+      await openChatUrl(cdp, job.chat_url);
     }
   }
 
