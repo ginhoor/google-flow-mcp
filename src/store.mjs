@@ -6,7 +6,8 @@ import { clampMaxRunning, ensureRuntimeDirs } from "./config.mjs";
 
 export const TERMINAL_STATES = new Set(["done", "error", "canceled", "unconfirmed"]);
 export const ACTIVE_STATES = new Set(["queued", "starting", "sending", "running", "downloading"]);
-const REQUEST_ID_RE = /^[a-zA-Z0-9._:-]{1,120}$/;
+export const ALL_JOB_STATES = new Set([...ACTIVE_STATES, ...TERMINAL_STATES]);
+export const REQUEST_ID_RE = /^[a-zA-Z0-9._:-]{1,120}$/;
 
 function writeJsonAtomic(filePath, obj) {
   const dir = path.dirname(filePath);
@@ -49,6 +50,10 @@ export function getEffectiveSettings(cfg) {
       Number.isInteger(saved.cooldown_ms) && saved.cooldown_ms >= 0
         ? saved.cooldown_ms
         : cfg.cooldownMs,
+    idle_exit_ms:
+      Number.isInteger(saved.idle_exit_ms) && saved.idle_exit_ms >= 0
+        ? saved.idle_exit_ms
+        : cfg.idleExitMs,
   };
 }
 
@@ -177,7 +182,7 @@ export class JobStore {
     );
   }
 
-  createJob({
+  createJobWithMeta({
     kind = "video",
     model = "omni",
     resolution = "720p",
@@ -191,54 +196,85 @@ export class JobStore {
     initialState = "queued",
     initialError = null,
   }) {
+    const incomingReq = request ? JSON.stringify(request) : "";
+    const checkExisting = (existing) => {
+      const existingReq = existing.request_json || "";
+      if (
+        existing.kind !== kind ||
+        (existingReq && incomingReq && existingReq !== incomingReq)
+      ) {
+        const err = new Error(
+          `request_id '${requestId}' already exists with different parameters (job_id=${existing.id})`
+        );
+        err.code = "idempotency_conflict";
+        err.existing_job_id = existing.id;
+        throw err;
+      }
+      return { job: hydrateJob(existing), replayed: true };
+    };
+
     if (requestId !== null && requestId !== undefined && requestId !== "") {
       if (!REQUEST_ID_RE.test(String(requestId))) {
-        throw new Error(`Invalid request_id '${requestId}': must match ${REQUEST_ID_RE}`);
+        const err = new Error(`Invalid request_id '${requestId}': must match ${REQUEST_ID_RE}`);
+        err.code = "invalid_request";
+        throw err;
       }
       const existing = this.db
         .prepare("SELECT * FROM jobs WHERE dedup = ?")
         .get(String(requestId));
       if (existing) {
-        const existingReq = existing.request_json || "";
-        const incomingReq = request ? JSON.stringify(request) : "";
-        if (existingReq && incomingReq && existingReq !== incomingReq) {
-          throw new Error(
-            `request_id '${requestId}' already exists with different parameters (job_id=${existing.id})`
-          );
-        }
-        return hydrateJob(existing);
+        return checkExisting(existing);
       }
     }
 
     const id = crypto.randomBytes(8).toString("hex");
     const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO jobs (
-          id, state, kind, model, resolution, duration_s, aspect_ratio,
-          prompt, attachments_json, request_json, dedup, estimated_credits,
-          error, last_activity_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        id,
-        initialState,
-        kind,
-        model,
-        resolution,
-        durationS,
-        aspectRatio,
-        prompt,
-        JSON.stringify(attachments),
-        request ? JSON.stringify(request) : null,
-        requestId ? String(requestId) : null,
-        estimatedCredits,
-        initialError,
-        now,
-        now,
-        now
-      );
-    return this.getJob(id);
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO jobs (
+            id, state, kind, model, resolution, duration_s, aspect_ratio,
+            prompt, attachments_json, request_json, dedup, estimated_credits,
+            error, last_activity_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          initialState,
+          kind,
+          model,
+          resolution,
+          durationS,
+          aspectRatio,
+          prompt,
+          JSON.stringify(attachments),
+          request ? JSON.stringify(request) : null,
+          requestId ? String(requestId) : null,
+          estimatedCredits,
+          initialError,
+          now,
+          now,
+          now
+        );
+    } catch (err) {
+      if (
+        requestId &&
+        /UNIQUE constraint failed/i.test(String(err?.message || ""))
+      ) {
+        const existing = this.db
+          .prepare("SELECT * FROM jobs WHERE dedup = ?")
+          .get(String(requestId));
+        if (existing) {
+          return checkExisting(existing);
+        }
+      }
+      throw err;
+    }
+    return { job: this.getJob(id), replayed: false };
+  }
+
+  createJob(opts) {
+    return this.createJobWithMeta(opts).job;
   }
 
   updateJob(id, patch) {
@@ -281,7 +317,31 @@ export class JobStore {
          WHERE state IN ('starting', 'sending')`
       )
       .run(now);
-    return Number(res.changes || 0);
+    const expRes = this.db
+      .prepare(
+        `UPDATE jobs
+         SET state = 'error',
+             error = COALESCE(error, 'export_interrupted_retryable'),
+             updated_at = ?
+         WHERE kind = 'export' AND state = 'downloading'`
+      )
+      .run(now);
+    return Number(res.changes || 0) + Number(expRes.changes || 0);
+  }
+
+  appendSourceJobExport(sourceJobId, exportEntry) {
+    const source = this.getJob(sourceJobId);
+    if (!source) return null;
+    const baseResult = source.result && typeof source.result === "object" ? { ...source.result } : {};
+    const exportsList = Array.isArray(baseResult.exports) ? [...baseResult.exports] : [];
+    const idx = exportsList.findIndex((e) => e.export_job_id === exportEntry.export_job_id);
+    if (idx >= 0) {
+      exportsList[idx] = exportEntry;
+    } else {
+      exportsList.push(exportEntry);
+    }
+    baseResult.exports = exportsList;
+    return this.updateJob(sourceJobId, { result_json: JSON.stringify(baseResult) });
   }
 
   failUnaffordableQueuedJobs(availableCredits, resetText = null) {
@@ -340,17 +400,22 @@ export class JobStore {
     return idx >= 0 ? idx + 1 : null;
   }
 
-  listJobs(limit = 20, stateFilter = null) {
-    let rows;
+  listJobs(limit = 20, stateFilter = null, kindFilter = null) {
+    const clauses = [];
+    const params = [];
     if (stateFilter) {
-      rows = this.db
-        .prepare("SELECT * FROM jobs WHERE state = ? ORDER BY created_at DESC LIMIT ?")
-        .all(stateFilter, limit);
-    } else {
-      rows = this.db
-        .prepare("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?")
-        .all(limit);
+      clauses.push("state = ?");
+      params.push(stateFilter);
     }
+    if (kindFilter) {
+      clauses.push("kind = ?");
+      params.push(kindFilter);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM jobs ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(...params);
     return rows.map(hydrateJob);
   }
 

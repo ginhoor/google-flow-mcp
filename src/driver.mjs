@@ -4,30 +4,37 @@ import { withPageCDP } from "./cdp.mjs";
 import { isDedicatedChromeRunning, launchDedicatedChrome } from "./chrome.mjs";
 import { detectInsufficientCreditsText, recordCredits } from "./credits.mjs";
 import { classifyFlowPage, createPreviewGrid } from "./flow.mjs";
+import { inspectMediaFile } from "./media.mjs";
 import { JobStore, readSettings, writeSettings } from "./store.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const VIDEO_MODEL_ALIASES = {
+export const VIDEO_MODEL_ALIASES = {
   omni: "Omni 1.2 Flash",
   "omni-1.2-flash": "Omni 1.2 Flash",
   "omni-flash": "Omni 1.2 Flash",
+  "omni 1.2 flash": "Omni 1.2 Flash",
   "veo-lite": "Veo 3.1 - Lite",
   "veo-3.1-lite": "Veo 3.1 - Lite",
+  "veo 3.1 - lite": "Veo 3.1 - Lite",
   "veo-lite-lp": "Veo 3.1 - Lite [Lower Priority]",
   "veo-3.1-lite-lp": "Veo 3.1 - Lite [Lower Priority]",
+  "veo 3.1 - lite [lower priority]": "Veo 3.1 - Lite [Lower Priority]",
 };
 
-const IMAGE_MODEL_ALIASES = {
+export const IMAGE_MODEL_ALIASES = {
   "nano-banana-3": "Nano Banana 3",
   nb3: "Nano Banana 3",
+  "nano banana 3": "Nano Banana 3",
   "nano-banana-2.1": "Nano Banana 2.1",
   "nb2.1": "Nano Banana 2.1",
+  "nano banana 2.1": "Nano Banana 2.1",
   "nano-banana-2-lite": "Nano Banana 2 Lite",
   "nb2-lite": "Nano Banana 2 Lite",
+  "nano banana 2 lite": "Nano Banana 2 Lite",
 };
 
-const THINKING_ALIASES = {
+export const THINKING_ALIASES = {
   low: { zh: "低", en: "Low" },
   medium: { zh: "中", en: "Medium" },
   high: { zh: "高", en: "High" },
@@ -1084,9 +1091,18 @@ export async function downloadFromCurrentEditPage(cdp, cfg, { quality = "origina
     const previewPath = path.join(cfg.previewsDir, `${path.basename(dl.path, ".mp4")}_2x2.png`);
     preview = await createPreviewGrid(dl.path, previewPath);
   }
+  const meta = inspectMediaFile(dl.path, preview);
 
   return {
     ...dl,
+    filename: meta.filename,
+    sha256: meta.sha256,
+    mime_type: meta.mime_type,
+    width: meta.width,
+    height: meta.height,
+    codec: meta.codec,
+    duration_s: meta.duration_s,
+    preview_path: meta.preview_path,
     selected_option: targetItem.text,
     available_options: items.map((i) => i.text),
     preview,
@@ -1194,6 +1210,33 @@ export async function downloadChatOutputs(cdp, cfg, job, tiles) {
   return { downloads, clipUrls };
 }
 
+export async function exportClipWithCDP(
+  cdp,
+  cfg,
+  { clipUrl, quality = "original", outputDir = cfg.downloadsDir, filenamePrefix = null }
+) {
+  await cdp.navigate(clipUrl);
+  for (let w = 0; w < 20; w++) {
+    await sleep(500);
+    const ready = await cdp.evalJS(
+      `Boolean(document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]'))`
+    );
+    if (ready) break;
+  }
+  await ensureAuthenticated(cdp);
+
+  const dl = await downloadFromCurrentEditPage(cdp, cfg, {
+    quality,
+    outputDir,
+    filenamePrefix: filenamePrefix || `flow_export_${quality}`,
+  });
+  return {
+    clip_url: clipUrl,
+    quality,
+    ...dl,
+  };
+}
+
 export async function downloadClip(
   cfg,
   { jobId = null, clipUrl = null, clipIndex = 0, quality = "original", outputDir = cfg.downloadsDir }
@@ -1216,25 +1259,11 @@ export async function downloadClip(
   }
 
   return withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
-    await cdp.navigate(targetUrl);
-    for (let w = 0; w < 20; w++) {
-      await sleep(500);
-      const ready = await cdp.evalJS(
-        `Boolean(document.querySelector('button[aria-label="下载媒体内容"], button[aria-label*="Download"]'))`
-      );
-      if (ready) break;
-    }
-    await ensureAuthenticated(cdp);
-
-    const dl = await downloadFromCurrentEditPage(cdp, cfg, {
+    return exportClipWithCDP(cdp, cfg, {
+      clipUrl: targetUrl,
       quality,
       outputDir,
       filenamePrefix: `flow_export_${quality}`,
     });
-    return {
-      clip_url: targetUrl,
-      quality,
-      ...dl,
-    };
   });
 }

@@ -15,12 +15,21 @@ import {
   downloadChatOutputs,
   durationToSliderIndex,
   ensureProjectReady,
+  exportClipWithCDP,
   pollChatState,
   readLiveCredits,
   resolveImageModelLabel,
   resolveModelLabel,
   submitJobInNewChat,
 } from "./driver.mjs";
+import {
+  IPC_VERSION,
+  WORKER_VERSION,
+  createIpcServer,
+  ipcRequest,
+  validateLocalImageFile,
+} from "./ipc.mjs";
+import { inspectMediaFile } from "./media.mjs";
 import {
   JobStore,
   TERMINAL_STATES,
@@ -35,7 +44,6 @@ import {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_SCRIPT = path.resolve(__dirname, "..", "bin", "google-flow-mcp.mjs");
-const WORKER_VERSION = "0.4.1";
 
 export function pollIntervalMs(activeCount) {
   if (activeCount <= 1) return 3000;
@@ -55,12 +63,19 @@ export function isProcessAlive(pid) {
 
 export function getRunnerStatus(cfg) {
   try {
-    if (!fs.existsSync(cfg.runnerLockPath)) return { alive: false, pid: null };
+    if (!fs.existsSync(cfg.runnerLockPath)) {
+      return { alive: false, pid: null, startedAt: null, socketPath: cfg.socketPath };
+    }
     const info = JSON.parse(fs.readFileSync(cfg.runnerLockPath, "utf-8"));
     const alive = isProcessAlive(info?.pid);
-    return { alive, pid: alive ? info.pid : null, startedAt: info?.startedAt || null };
+    return {
+      alive,
+      pid: alive ? info.pid : null,
+      startedAt: info?.startedAt || null,
+      socketPath: info?.socketPath || cfg.socketPath,
+    };
   } catch {
-    return { alive: false, pid: null };
+    return { alive: false, pid: null, startedAt: null, socketPath: cfg.socketPath };
   }
 }
 
@@ -68,10 +83,15 @@ function acquireRunnerLock(cfg) {
   ensureRuntimeDirs(cfg);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const fd = fs.openSync(cfg.runnerLockPath, "wx");
+      const fd = fs.openSync(cfg.runnerLockPath, "wx", 0o600);
       fs.writeFileSync(
         fd,
-        JSON.stringify({ pid: process.pid, version: WORKER_VERSION, startedAt: Date.now() })
+        JSON.stringify({
+          pid: process.pid,
+          version: WORKER_VERSION,
+          startedAt: Date.now(),
+          socketPath: cfg.socketPath,
+        })
       );
       return fd;
     } catch (err) {
@@ -88,32 +108,86 @@ function acquireRunnerLock(cfg) {
   return null;
 }
 
-export async function ensureWorkerRunning(cfg) {
-  const st = getRunnerStatus(cfg);
-  if (st.alive) return st;
+async function probeWorkerHealth(socketPath, timeoutMs = 250) {
+  try {
+    const res = await ipcRequest(socketPath, {
+      method: "GET",
+      path: "/v1/health",
+      timeoutMs,
+    });
+    if (res.status === 200 && res.data?.ok === true && Number.isInteger(res.data?.pid)) {
+      return res.data;
+    }
+  } catch {}
+  return null;
+}
 
-  ensureRuntimeDirs(cfg);
-  const logFd = fs.openSync(cfg.runnerLogPath, "a");
-  const child = spawn(process.execPath, [BIN_SCRIPT, "worker"], {
-    detached: true,
-    stdio: ["ignore", logFd, logFd],
-    env: {
-      ...process.env,
-      GOOGLE_FLOW_WORKER_HOME: cfg.home,
-      GOOGLE_FLOW_CDP_HOST: cfg.cdpHost,
-      GOOGLE_FLOW_CDP_PORT: String(cfg.cdpPort),
-    },
-  });
-  child.unref();
-  fs.closeSync(logFd);
-
-  const deadline = Date.now() + 6000;
-  while (Date.now() < deadline) {
-    await sleep(150);
-    const cur = getRunnerStatus(cfg);
-    if (cur.alive) return cur;
+export async function ensureWorkerRunning(cfg, { timeoutMs = 6000 } = {}) {
+  const existingHealth = await probeWorkerHealth(cfg.socketPath, 250);
+  if (existingHealth) {
+    return {
+      ok: true,
+      alive: true,
+      pid: existingHealth.pid,
+      startedAt: getRunnerStatus(cfg).startedAt,
+      socket_path: cfg.socketPath,
+      ready: true,
+      reused: true,
+      ipc_version: existingHealth.ipc_version || IPC_VERSION,
+    };
   }
-  return getRunnerStatus(cfg);
+
+  const st = getRunnerStatus(cfg);
+  let reused = st.alive;
+  if (!st.alive) {
+    ensureRuntimeDirs(cfg);
+    const logFd = fs.openSync(cfg.runnerLogPath, "a", 0o600);
+    const child = spawn(process.execPath, [BIN_SCRIPT, "worker"], {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: {
+        ...process.env,
+        GOOGLE_FLOW_WORKER_HOME: cfg.home,
+        GOOGLE_FLOW_WORKER_SOCK: cfg.socketPath,
+        GOOGLE_FLOW_CDP_HOST: cfg.cdpHost,
+        GOOGLE_FLOW_CDP_PORT: String(cfg.cdpPort),
+        GOOGLE_FLOW_IDLE_EXIT_MS: String(cfg.idleExitMs),
+      },
+    });
+    child.unref();
+    fs.closeSync(logFd);
+  }
+
+  const deadline = Date.now() + Math.max(200, timeoutMs);
+  while (Date.now() < deadline) {
+    const health = await probeWorkerHealth(cfg.socketPath, 200);
+    if (health) {
+      return {
+        ok: true,
+        alive: true,
+        pid: health.pid,
+        startedAt: getRunnerStatus(cfg).startedAt,
+        socket_path: cfg.socketPath,
+        ready: true,
+        reused,
+        ipc_version: health.ipc_version || IPC_VERSION,
+      };
+    }
+    await sleep(20);
+  }
+
+  const cur = getRunnerStatus(cfg);
+  return {
+    ok: false,
+    alive: cur.alive,
+    pid: cur.pid,
+    startedAt: cur.startedAt,
+    socket_path: cfg.socketPath,
+    ready: false,
+    reused: false,
+    ipc_version: IPC_VERSION,
+    error: cur.alive ? "worker_socket_unavailable" : "worker_failed_to_start",
+  };
 }
 
 function logWorker(cfg, msg) {
@@ -122,18 +196,154 @@ function logWorker(cfg, msg) {
   } catch {}
 }
 
-export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
+function createDefaultDriverOps() {
+  return {
+    isChromeRunning: (cfg) => isDedicatedChromeRunning(cfg),
+    launchChrome: (cfg, opts) => launchDedicatedChrome(cfg, opts),
+    withCDP: (cdpBaseUrl, fn) => withPageCDP(cdpBaseUrl, fn),
+    ensureProjectReady: (cdp, cfg) => ensureProjectReady(cdp, cfg),
+    readLiveCredits: (cdp, cfg) => readLiveCredits(cdp, cfg),
+    pollChatState: (cdp, job) => pollChatState(cdp, job),
+    downloadChatOutputs: (cdp, cfg, job, tiles) => downloadChatOutputs(cdp, cfg, job, tiles),
+    submitJobInNewChat: (cdp, cfg, job, opts) => submitJobInNewChat(cdp, cfg, job, opts),
+    exportClip: (cdp, cfg, job) => {
+      const req = job.request || {};
+      return exportClipWithCDP(cdp, cfg, {
+        clipUrl: req.clip_url,
+        quality: req.quality || "original",
+        outputDir: req.output_dir || cfg.downloadsDir,
+        filenamePrefix: `flow_export_${req.source_job_id || job.id}_${req.quality || "original"}`,
+      });
+    },
+    async refreshLiveCredits(cfg) {
+      const status = await this.isChromeRunning(cfg);
+      if (!status.running) {
+        await this.launchChrome(cfg, { focus: false });
+      }
+      return this.withCDP(cfg.cdpBaseUrl, async (cdp) => {
+        await this.ensureProjectReady(cdp, cfg);
+        return this.readLiveCredits(cdp, cfg);
+      });
+    },
+  };
+}
+
+function enrichExportResult(exported, job) {
+  const req = job.request || {};
+  let meta = null;
+  if (exported?.path && fs.existsSync(exported.path)) {
+    try {
+      meta = inspectMediaFile(exported.path, exported.preview || null);
+    } catch {}
+  }
+  const outputPath = exported?.path || meta?.path || null;
+  const preview = exported?.preview || null;
+  const exportEntry = {
+    export_job_id: job.id,
+    source_job_id: req.source_job_id || null,
+    source_kind: req.source_kind || null,
+    clip_index: req.clip_index ?? 0,
+    clip_url: exported?.clip_url || req.clip_url || null,
+    quality: req.quality || exported?.quality || "original",
+    selected_option: exported?.selected_option ?? null,
+    available_options: Array.isArray(exported?.available_options)
+      ? exported.available_options
+      : [],
+    path: outputPath,
+    filename:
+      exported?.filename ||
+      exported?.suggestedFilename ||
+      meta?.filename ||
+      (outputPath ? path.basename(outputPath) : null),
+    bytes: exported?.bytes ?? meta?.bytes ?? null,
+    sha256: exported?.sha256 ?? meta?.sha256 ?? null,
+    mime_type: exported?.mime_type ?? meta?.mime_type ?? null,
+    width: exported?.width ?? meta?.width ?? preview?.width ?? null,
+    height: exported?.height ?? meta?.height ?? preview?.height ?? null,
+    codec: exported?.codec ?? meta?.codec ?? preview?.codec ?? null,
+    duration_s: exported?.duration_s ?? meta?.duration_s ?? preview?.duration_s ?? null,
+    preview_path: exported?.preview_path ?? meta?.preview_path ?? preview?.preview_path ?? null,
+    preview,
+    completed_at: Date.now(),
+    completed_at_iso: new Date().toISOString(),
+  };
+
+  const resultObj = {
+    job_id: job.id,
+    kind: "export",
+    state: "done",
+    source_job_id: exportEntry.source_job_id,
+    source_kind: exportEntry.source_kind,
+    clip_index: exportEntry.clip_index,
+    clip_url: exportEntry.clip_url,
+    quality: exportEntry.quality,
+    selected_option: exportEntry.selected_option,
+    available_options: exportEntry.available_options,
+    output: exportEntry,
+    downloads: [exportEntry],
+  };
+
+  return { exportEntry, resultObj };
+}
+
+export async function runWorkerLoop(cfg, options = {}) {
+  const {
+    idleExitMs: idleExitOverride = undefined,
+    enableIpc = true,
+    handleSignals = true,
+    abortSignal = null,
+    maxBodyBytes = undefined,
+    onReady = null,
+    driverOps: customDriverOps = null,
+  } = options;
+
   const lockFd = acquireRunnerLock(cfg);
   if (lockFd === null) {
     return { alreadyRunning: true };
   }
 
+  const ops = { ...createDefaultDriverOps(), ...(customDriverOps || {}) };
   const store = new JobStore(cfg);
   let lastPollCursor = -1;
   let lastSubmitAt = 0;
   let lastCreditsRefreshAt = 0;
   let idleSince = Date.now();
   let blockedReason = null;
+  let uiBusy = false;
+  let pendingCreditsRefresh = null;
+  let shuttingDown = false;
+  let ipc = null;
+
+  let wakeResolve = null;
+  const notifyWake = () => {
+    if (wakeResolve) {
+      const r = wakeResolve;
+      wakeResolve = null;
+      r();
+    }
+  };
+  const waitInterruptible = (ms) => {
+    if (shuttingDown || ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (wakeResolve === finish) wakeResolve = null;
+        resolve();
+      };
+      wakeResolve = finish;
+      const timer = setTimeout(finish, ms);
+    });
+  };
+
+  const resolveIdleExitMs = (settings) => {
+    if (Number.isInteger(idleExitOverride) && idleExitOverride >= 0) {
+      return idleExitOverride;
+    }
+    return settings.idle_exit_ms;
+  };
 
   const writeReady = (state, extras = {}) => {
     const settings = getEffectiveSettings(cfg);
@@ -144,6 +354,8 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
     writeReadySnapshot(cfg, {
       pid: process.pid,
       version: WORKER_VERSION,
+      ipc_version: IPC_VERSION,
+      socket_path: cfg.socketPath,
       state,
       max_running: settings.max_running,
       active_count: activeRows.length,
@@ -166,52 +378,172 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
     });
   };
 
+  const stop = () => {
+    shuttingDown = true;
+    notifyWake();
+  };
+
+  const onSignal = (sig) => {
+    logWorker(cfg, `Received ${sig}; shutting down cleanly`);
+    stop();
+  };
+  const onAbort = () => stop();
+
+  if (handleSignals) {
+    process.on("SIGTERM", onSignal);
+    process.on("SIGINT", onSignal);
+  }
+  if (abortSignal) {
+    if (abortSignal.aborted) {
+      shuttingDown = true;
+    } else {
+      abortSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
   try {
     const recovered = store.recoverInterrupted();
     if (recovered > 0) {
-      logWorker(cfg, `Recovered ${recovered} interrupted starting/sending jobs to unconfirmed`);
+      logWorker(cfg, `Recovered ${recovered} interrupted jobs`);
     }
-    writeReady("idle");
 
-    while (true) {
+    if (enableIpc) {
+      ipc = createIpcServer({
+        cfg,
+        store,
+        maxBodyBytes,
+        runtime: {
+          isUiBusy: () => uiBusy,
+          isCreditsRefreshInFlight: () => Boolean(pendingCreditsRefresh),
+          getBlockedReason: () => blockedReason,
+          touchActivity: () => {
+            idleSince = Date.now();
+          },
+        },
+        onWake: notifyWake,
+        onJobChanged: (jobId) => {
+          idleSince = Date.now();
+          ipc?.notifyWaiters(jobId);
+        },
+        requestLiveCredits: () => {
+          if (shuttingDown) {
+            return Promise.reject(new Error("Worker is shutting down"));
+          }
+          if (uiBusy || pendingCreditsRefresh || store.summary().active > 0) {
+            const err = new Error("Worker is busy with active or queued jobs");
+            err.code = "busy";
+            return Promise.reject(err);
+          }
+          return new Promise((resolve, reject) => {
+            pendingCreditsRefresh = { resolve, reject };
+            idleSince = Date.now();
+            notifyWake();
+          });
+        },
+      });
+      await ipc.start();
+    }
+
+    writeReady("idle");
+    if (typeof onReady === "function") {
+      onReady({ socketPath: cfg.socketPath, ipc, stop });
+    }
+
+    while (!shuttingDown) {
       const settings = getEffectiveSettings(cfg);
       const runningRows = store.listByStates(["running", "downloading"]);
       const queuedRows = store.listByStates(["queued"]);
 
-      if (runningRows.length === 0 && queuedRows.length === 0) {
-        blockedReason = null;
-        writeReady("idle");
-        if (Date.now() - idleSince >= idleExitMs) {
-          logWorker(cfg, "Worker idle timeout reached; exiting cleanly");
-          break;
+      // Serialized live credits refresh ONLY when completely idle
+      if (pendingCreditsRefresh && runningRows.length === 0 && queuedRows.length === 0) {
+        const req = pendingCreditsRefresh;
+        pendingCreditsRefresh = null;
+        uiBusy = true;
+        idleSince = Date.now();
+        writeReady("busy");
+        try {
+          const fresh = await ops.refreshLiveCredits(cfg);
+          blockedReason = null;
+          lastCreditsRefreshAt = Date.now();
+          const snap =
+            fresh && (fresh.credits !== null || fresh.reset_text || fresh.plan_tier)
+              ? recordCredits(cfg, fresh, "live")
+              : readCreditsSnapshot(cfg);
+          req.resolve({ snapshot: snap, refreshed: true });
+        } catch (err) {
+          if (err?.authState) {
+            blockedReason = err.message;
+            ipc?.notifyWaiters("*");
+          }
+          req.reject(err);
+        } finally {
+          uiBusy = false;
+          idleSince = Date.now();
+          writeReady(blockedReason ? "blocked" : "idle");
         }
-        await sleep(1000);
         continue;
       }
 
+      if (runningRows.length === 0 && queuedRows.length === 0) {
+        writeReady(blockedReason ? "blocked" : "idle");
+        const effectiveIdleExitMs = resolveIdleExitMs(settings);
+        const activeHttp = ipc ? ipc.getStats().activeRequests : 0;
+        if (
+          effectiveIdleExitMs > 0 &&
+          activeHttp === 0 &&
+          !pendingCreditsRefresh &&
+          Date.now() - idleSince >= effectiveIdleExitMs
+        ) {
+          logWorker(cfg, "Worker idle timeout reached; exiting cleanly");
+          break;
+        }
+        const waitMs =
+          effectiveIdleExitMs > 0
+            ? Math.max(25, Math.min(1000, effectiveIdleExitMs - (Date.now() - idleSince)))
+            : 1000;
+        await waitInterruptible(waitMs);
+        continue;
+      }
+
+      // If a live credits refresh raced in right as a job arrived, fail it cleanly with busy
+      if (pendingCreditsRefresh) {
+        const req = pendingCreditsRefresh;
+        pendingCreditsRefresh = null;
+        const busyErr = new Error("Worker became busy with queued jobs");
+        busyErr.code = "busy";
+        req.reject(busyErr);
+      }
+
       idleSince = Date.now();
+      uiBusy = true;
+      writeReady("busy");
 
       try {
-        const chromeStatus = await isDedicatedChromeRunning(cfg);
+        const chromeStatus = await ops.isChromeRunning(cfg);
         if (!chromeStatus.running) {
-          await launchDedicatedChrome(cfg, { focus: false });
+          await ops.launchChrome(cfg, { focus: false });
         }
 
-        await withPageCDP(cfg.cdpBaseUrl, async (cdp) => {
-          await ensureProjectReady(cdp, cfg);
+        await ops.withCDP(cfg.cdpBaseUrl, async (cdp) => {
+          await ops.ensureProjectReady(cdp, cfg);
           blockedReason = null;
+
+          const hasGenerationWork =
+            store.listByStates(["running"]).length > 0 ||
+            store.listByStates(["queued"]).some((j) => j.kind !== "export");
 
           // 1. Refresh credits snapshot periodically (60s when active) or if missing
           const cachedCreds = readCreditsSnapshot(cfg);
           const needCreditsRefresh =
-            !cachedCreds ||
-            cachedCreds.credits === null ||
-            Date.now() - lastCreditsRefreshAt >= 60_000;
+            hasGenerationWork &&
+            (!cachedCreds ||
+              cachedCreds.credits === null ||
+              Date.now() - lastCreditsRefreshAt >= 60_000);
           let liveCreds = cachedCreds;
           if (needCreditsRefresh) {
-            const fresh = await readLiveCredits(cdp, cfg);
+            const fresh = await ops.readLiveCredits(cdp, cfg);
             lastCreditsRefreshAt = Date.now();
-            if (fresh.credits !== null) {
+            if (fresh && fresh.credits !== null) {
               liveCreds = recordCredits(cfg, fresh, "worker");
             }
           }
@@ -224,6 +556,7 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
             );
             for (const d of drained) {
               logWorker(cfg, `Fast-failed queued job ${d.id}: ${d.error}`);
+              ipc?.notifyWaiters(d.id);
             }
           }
 
@@ -233,6 +566,7 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
             lastPollCursor = -1;
           } else {
             for (let step = 0; step < activeNow.length; step++) {
+              if (shuttingDown) break;
               const idx = (lastPollCursor + 1 + step) % activeNow.length;
               const job = store.getJob(activeNow[idx].id);
               if (!job || job.state !== "running") continue;
@@ -240,6 +574,7 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
 
               if (job.cancel_requested) {
                 store.updateJob(job.id, { state: "canceled", error: "canceled_by_user" });
+                ipc?.notifyWaiters(job.id);
                 logWorker(cfg, `Canceled running job ${job.id}`);
                 continue;
               }
@@ -249,16 +584,19 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
                   state: "unconfirmed",
                   error: "missing_chat_url_check_flow",
                 });
+                ipc?.notifyWaiters(job.id);
                 continue;
               }
 
-              const poll = await pollChatState(cdp, job);
+              const poll = await ops.pollChatState(cdp, job);
               if (poll.status === "credits_exhausted") {
-                const fresh = await readLiveCredits(cdp, cfg);
+                const fresh = await ops.readLiveCredits(cdp, cfg);
                 lastCreditsRefreshAt = Date.now();
                 store.updateJob(job.id, { state: "error", error: poll.error });
-                if (fresh.credits !== null) {
-                  store.failUnaffordableQueuedJobs(fresh.credits, fresh.reset_text);
+                ipc?.notifyWaiters(job.id);
+                if (fresh && fresh.credits !== null) {
+                  const drained = store.failUnaffordableQueuedJobs(fresh.credits, fresh.reset_text);
+                  for (const d of drained) ipc?.notifyWaiters(d.id);
                 }
                 logWorker(cfg, `Job ${job.id} hit credits_exhausted: ${poll.error}`);
                 continue;
@@ -266,6 +604,7 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
 
               if (poll.status === "failed") {
                 store.updateJob(job.id, { state: "error", error: poll.error });
+                ipc?.notifyWaiters(job.id);
                 logWorker(cfg, `Job ${job.id} failed: ${poll.error}`);
                 continue;
               }
@@ -277,14 +616,15 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
                   last_activity_at: Date.now(),
                 });
                 writeReady("busy");
+                ipc?.notifyWaiters(job.id);
                 try {
-                  const { downloads, clipUrls } = await downloadChatOutputs(
+                  const { downloads, clipUrls } = await ops.downloadChatOutputs(
                     cdp,
                     cfg,
                     job,
                     poll.tiles
                   );
-                  const fresh = await readLiveCredits(cdp, cfg);
+                  const fresh = await ops.readLiveCredits(cdp, cfg);
                   lastCreditsRefreshAt = Date.now();
                   const outputPaths = downloads.map((d) => d.path);
                   const firstPreview =
@@ -303,13 +643,13 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
                     duration_s: job.duration_s,
                     count: downloads.length,
                     estimated_credits: job.estimated_credits,
-                    credits_after: fresh.credits ?? null,
-                    reset_text: fresh.reset_text ?? null,
+                    credits_after: fresh?.credits ?? null,
+                    reset_text: fresh?.reset_text ?? null,
                     downloads,
                   };
                   store.updateJob(job.id, {
                     state: "done",
-                    credits_after: fresh.credits ?? null,
+                    credits_after: fresh?.credits ?? null,
                     clip_urls_json: JSON.stringify(clipUrls),
                     output_paths_json: JSON.stringify(outputPaths),
                     preview_path: firstPreview,
@@ -317,18 +657,21 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
                     progress_text: "100%",
                     last_activity_at: Date.now(),
                   });
-                  if (fresh.credits !== null) {
-                    store.failUnaffordableQueuedJobs(fresh.credits, fresh.reset_text);
+                  ipc?.notifyWaiters(job.id);
+                  if (fresh && fresh.credits !== null) {
+                    const drained = store.failUnaffordableQueuedJobs(fresh.credits, fresh.reset_text);
+                    for (const d of drained) ipc?.notifyWaiters(d.id);
                   }
                   logWorker(
                     cfg,
-                    `Job ${job.id} done (${downloads.length} files, credits_after=${fresh.credits})`
+                    `Job ${job.id} done (${downloads.length} files, credits_after=${fresh?.credits})`
                   );
                 } catch (dlErr) {
                   store.updateJob(job.id, {
                     state: "error",
                     error: `download_failed: ${dlErr.message}`,
                   });
+                  ipc?.notifyWaiters(job.id);
                   logWorker(cfg, `Job ${job.id} download error: ${dlErr.message}`);
                 }
                 continue;
@@ -343,101 +686,208 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
                   last_activity_at: now,
                 });
               } else {
-                const timeoutMs = ((job.request?.timeout_s || 300) * 1000);
+                const timeoutMs = (job.request?.timeout_s || 300) * 1000;
                 const idleFor = now - (job.last_activity_at || job.updated_at || now);
                 if (idleFor > timeoutMs) {
                   store.updateJob(job.id, {
                     state: "error",
                     error: `stalled_timeout: no progress for ${Math.round(idleFor / 1000)}s`,
                   });
+                  ipc?.notifyWaiters(job.id);
                   logWorker(cfg, `Job ${job.id} stalled_timeout`);
                 }
               }
             }
           }
 
-          // 4. Dispatch queued jobs up to max_running with conservative cooldown pacing
-          const stillRunning = store.listByStates(["running", "downloading"]).length;
-          const remainingSlots = settings.max_running - stillRunning;
-          const nextQueued = store.listByStates(["queued"]);
-
-          if (remainingSlots > 0 && nextQueued.length > 0) {
-            const job = nextQueued[0];
-            const elapsed = Date.now() - lastSubmitAt;
-            if (lastSubmitAt > 0 && elapsed < settings.cooldown_ms) {
-              await sleep(settings.cooldown_ms - elapsed + Math.floor(Math.random() * 600));
-            }
-
-            // Re-check live credits & cancellation right before claiming
-            const freshJob = store.getJob(job.id);
-            if (freshJob && freshJob.state === "queued") {
-              const latestCreds = readCreditsSnapshot(cfg);
-              const aff = checkCreditAffordability(freshJob.estimated_credits ?? 0, latestCreds, {
-                maxAgeMs: 180_000,
-              });
-              if (!aff.affordable) {
-                store.updateJob(freshJob.id, { state: "error", error: aff.reason });
-                store.failUnaffordableQueuedJobs(aff.credits, latestCreds?.reset_text);
-                logWorker(cfg, `Pre-dispatch fail-fast ${freshJob.id}: ${aff.reason}`);
-              } else {
-                store.updateJob(freshJob.id, {
-                  state: "starting",
-                  last_activity_at: Date.now(),
-                });
-                writeReady("busy");
-                let pressed = false;
-                try {
-                  const submitted = await submitJobInNewChat(cdp, cfg, freshJob, {
-                    availableCredits: latestCreds?.credits ?? null,
-                    resetText: latestCreds?.reset_text ?? null,
-                    onBeforePress: async (conf) => {
-                      pressed = true;
-                      store.updateJob(freshJob.id, {
-                        state: "sending",
-                        estimated_credits: conf.estimatedCredits ?? freshJob.estimated_credits,
-                        last_activity_at: Date.now(),
-                      });
-                    },
+          // 4a. Execute at most one queued `export` job serially inside the CDP session
+          if (!shuttingDown) {
+            const queuedExports = store
+              .listByStates(["queued"])
+              .filter((j) => j.kind === "export");
+            if (queuedExports.length > 0) {
+              const expJob = store.getJob(queuedExports[0].id);
+              if (expJob && expJob.state === "queued") {
+                if (expJob.cancel_requested) {
+                  store.updateJob(expJob.id, {
+                    state: "canceled",
+                    error: "canceled_before_send",
                   });
-                  lastSubmitAt = Date.now();
-                  store.updateJob(freshJob.id, {
-                    state: "running",
-                    chat_url: submitted.chatUrl,
-                    estimated_credits: submitted.estimatedCredits,
-                    progress_text: "0%",
+                  ipc?.notifyWaiters(expJob.id);
+                } else {
+                  store.updateJob(expJob.id, {
+                    state: "downloading",
+                    progress_text: "exporting",
                     last_activity_at: Date.now(),
                   });
-                  logWorker(
-                    cfg,
-                    `Dispatched job ${freshJob.id} (${freshJob.kind}) -> ${submitted.chatUrl} (est=${submitted.estimatedCredits} credits)`
-                  );
-                } catch (err) {
-                  if (err.code === "credits_exhausted") {
-                    const fresh = await readLiveCredits(cdp, cfg).catch(() => ({}));
-                    lastCreditsRefreshAt = Date.now();
-                    store.updateJob(freshJob.id, { state: "error", error: err.message });
-                    if (fresh.credits !== null && fresh.credits !== undefined) {
-                      store.failUnaffordableQueuedJobs(fresh.credits, fresh.reset_text);
-                    } else if ((freshJob.estimated_credits ?? 0) > 0) {
-                      store.failUnaffordableQueuedJobs(0, latestCreds?.reset_text);
-                    }
-                    logWorker(cfg, `Submit credits_exhausted ${freshJob.id}: ${err.message}`);
-                  } else if (err.code === "credit_cap_exceeded") {
-                    store.updateJob(freshJob.id, { state: "error", error: err.message });
-                    logWorker(cfg, `Submit credit_cap_exceeded ${freshJob.id}: ${err.message}`);
-                  } else if (err.authState) {
-                    blockedReason = err.message;
-                    store.updateJob(freshJob.id, { state: "queued" });
-                    logWorker(cfg, `Blocked on auth while dispatching ${freshJob.id}: ${err.message}`);
-                  } else if (pressed || err.pressed) {
-                    store.updateJob(freshJob.id, {
-                      state: "unconfirmed",
-                      error: err.message,
+                  writeReady("busy");
+                  ipc?.notifyWaiters(expJob.id);
+                  try {
+                    const exported = await ops.exportClip(cdp, cfg, expJob);
+                    const { exportEntry, resultObj } = enrichExportResult(exported, expJob);
+                    const req = expJob.request || {};
+                    const previewPath =
+                      exportEntry.preview_path ||
+                      (req.source_kind === "image" ? exportEntry.path : null);
+                    store.updateJob(expJob.id, {
+                      state: "done",
+                      clip_urls_json: JSON.stringify(
+                        exportEntry.clip_url ? [exportEntry.clip_url] : []
+                      ),
+                      output_paths_json: JSON.stringify(
+                        exportEntry.path ? [exportEntry.path] : []
+                      ),
+                      preview_path: previewPath,
+                      result_json: JSON.stringify(resultObj),
+                      progress_text: "100%",
+                      last_activity_at: Date.now(),
                     });
-                    logWorker(cfg, `Job ${freshJob.id} unconfirmed after press: ${err.message}`);
-                  } else {
-                    store.updateJob(freshJob.id, { state: "error", error: err.message });
-                    logWorker(cfg, `Job ${freshJob.id} launch error: ${err.message}`);
+                    if (req.source_job_id) {
+                      store.appendSourceJobExport(req.source_job_id, exportEntry);
+                      ipc?.notifyWaiters(req.source_job_id);
+                    }
+                    ipc?.notifyWaiters(expJob.id);
+                    logWorker(
+                      cfg,
+                      `Export job ${expJob.id} done (${exportEntry.quality} -> ${exportEntry.path})`
+                    );
+                  } catch (expErr) {
+                    if (expErr?.authState) {
+                      blockedReason = expErr.message;
+                      store.updateJob(expJob.id, { state: "queued", progress_text: null });
+                      ipc?.notifyWaiters("*");
+                      logWorker(cfg, `Blocked on auth while exporting ${expJob.id}: ${expErr.message}`);
+                    } else if (
+                      expErr?.code === "unsupported_export" ||
+                      /not found in menu/i.test(String(expErr?.message || ""))
+                    ) {
+                      store.updateJob(expJob.id, {
+                        state: "error",
+                        error: `unsupported_export: ${expErr.message}`,
+                      });
+                      ipc?.notifyWaiters(expJob.id);
+                      logWorker(cfg, `Export job ${expJob.id} unsupported: ${expErr.message}`);
+                    } else {
+                      store.updateJob(expJob.id, {
+                        state: "error",
+                        error: `export_failed: ${expErr.message}`,
+                      });
+                      ipc?.notifyWaiters(expJob.id);
+                      logWorker(cfg, `Export job ${expJob.id} error: ${expErr.message}`);
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // 4b. Dispatch queued generation jobs up to max_running with conservative cooldown pacing
+          if (!shuttingDown) {
+            const stillRunning = store.listByStates(["running", "downloading"]).length;
+            const remainingSlots = settings.max_running - stillRunning;
+            const nextQueued = store
+              .listByStates(["queued"])
+              .filter((j) => j.kind !== "export");
+
+            if (remainingSlots > 0 && nextQueued.length > 0) {
+              const job = nextQueued[0];
+              const elapsed = Date.now() - lastSubmitAt;
+              if (lastSubmitAt > 0 && elapsed < settings.cooldown_ms) {
+                await waitInterruptible(
+                  settings.cooldown_ms - elapsed + Math.floor(Math.random() * 600)
+                );
+              }
+              if (shuttingDown) return;
+
+              const freshJob = store.getJob(job.id);
+              if (freshJob && freshJob.state === "queued") {
+                const latestCreds = readCreditsSnapshot(cfg);
+                const aff = checkCreditAffordability(freshJob.estimated_credits ?? 0, latestCreds, {
+                  maxAgeMs: 180_000,
+                });
+                if (!aff.affordable) {
+                  store.updateJob(freshJob.id, { state: "error", error: aff.reason });
+                  ipc?.notifyWaiters(freshJob.id);
+                  const drained = store.failUnaffordableQueuedJobs(
+                    aff.credits,
+                    latestCreds?.reset_text
+                  );
+                  for (const d of drained) ipc?.notifyWaiters(d.id);
+                  logWorker(cfg, `Pre-dispatch fail-fast ${freshJob.id}: ${aff.reason}`);
+                } else {
+                  store.updateJob(freshJob.id, {
+                    state: "starting",
+                    last_activity_at: Date.now(),
+                  });
+                  writeReady("busy");
+                  let pressed = false;
+                  try {
+                    const submitted = await ops.submitJobInNewChat(cdp, cfg, freshJob, {
+                      availableCredits: latestCreds?.credits ?? null,
+                      resetText: latestCreds?.reset_text ?? null,
+                      onBeforePress: async (conf) => {
+                        pressed = true;
+                        store.updateJob(freshJob.id, {
+                          state: "sending",
+                          estimated_credits: conf.estimatedCredits ?? freshJob.estimated_credits,
+                          last_activity_at: Date.now(),
+                        });
+                      },
+                    });
+                    lastSubmitAt = Date.now();
+                    store.updateJob(freshJob.id, {
+                      state: "running",
+                      chat_url: submitted.chatUrl,
+                      estimated_credits: submitted.estimatedCredits,
+                      progress_text: "0%",
+                      last_activity_at: Date.now(),
+                    });
+                    ipc?.notifyWaiters(freshJob.id);
+                    logWorker(
+                      cfg,
+                      `Dispatched job ${freshJob.id} (${freshJob.kind}) -> ${submitted.chatUrl} (est=${submitted.estimatedCredits} credits)`
+                    );
+                  } catch (err) {
+                    if (err.code === "credits_exhausted") {
+                      const fresh = await ops.readLiveCredits(cdp, cfg).catch(() => ({}));
+                      lastCreditsRefreshAt = Date.now();
+                      store.updateJob(freshJob.id, { state: "error", error: err.message });
+                      ipc?.notifyWaiters(freshJob.id);
+                      if (fresh && fresh.credits !== null && fresh.credits !== undefined) {
+                        const drained = store.failUnaffordableQueuedJobs(
+                          fresh.credits,
+                          fresh.reset_text
+                        );
+                        for (const d of drained) ipc?.notifyWaiters(d.id);
+                      } else if ((freshJob.estimated_credits ?? 0) > 0) {
+                        const drained = store.failUnaffordableQueuedJobs(0, latestCreds?.reset_text);
+                        for (const d of drained) ipc?.notifyWaiters(d.id);
+                      }
+                      logWorker(cfg, `Submit credits_exhausted ${freshJob.id}: ${err.message}`);
+                    } else if (err.code === "credit_cap_exceeded") {
+                      store.updateJob(freshJob.id, { state: "error", error: err.message });
+                      ipc?.notifyWaiters(freshJob.id);
+                      logWorker(cfg, `Submit credit_cap_exceeded ${freshJob.id}: ${err.message}`);
+                    } else if (err.authState) {
+                      blockedReason = err.message;
+                      store.updateJob(freshJob.id, { state: "queued" });
+                      ipc?.notifyWaiters("*");
+                      logWorker(
+                        cfg,
+                        `Blocked on auth while dispatching ${freshJob.id}: ${err.message}`
+                      );
+                    } else if (pressed || err.pressed) {
+                      store.updateJob(freshJob.id, {
+                        state: "unconfirmed",
+                        error: err.message,
+                      });
+                      ipc?.notifyWaiters(freshJob.id);
+                      logWorker(cfg, `Job ${freshJob.id} unconfirmed after press: ${err.message}`);
+                    } else {
+                      store.updateJob(freshJob.id, { state: "error", error: err.message });
+                      ipc?.notifyWaiters(freshJob.id);
+                      logWorker(cfg, `Job ${freshJob.id} launch error: ${err.message}`);
+                    }
                   }
                 }
               }
@@ -445,18 +895,52 @@ export async function runWorkerLoop(cfg, { idleExitMs = 10 * 60 * 1000 } = {}) {
           }
         });
       } catch (err) {
-        if (err.authState) {
+        if (err?.authState) {
           blockedReason = err.message;
+          ipc?.notifyWaiters("*");
         }
         logWorker(cfg, `Tick error: ${err.message}`);
+      } finally {
+        uiBusy = false;
       }
 
+      if (shuttingDown) break;
       const activeCount = store.listByStates(["running", "downloading"]).length;
+      const remainingQueued = store.listByStates(["queued"]);
       writeReady(blockedReason ? "blocked" : activeCount > 0 ? "busy" : "idle");
-      await sleep(pollIntervalMs(activeCount));
+
+      // Avoid artificial multi-second stall when more queued exports are ready right away
+      if (
+        !blockedReason &&
+        activeCount === 0 &&
+        remainingQueued.some((j) => j.kind === "export")
+      ) {
+        await waitInterruptible(25);
+      } else {
+        await waitInterruptible(pollIntervalMs(activeCount));
+      }
     }
   } finally {
-    store.close();
+    if (handleSignals) {
+      process.removeListener("SIGTERM", onSignal);
+      process.removeListener("SIGINT", onSignal);
+    }
+    if (abortSignal) {
+      abortSignal.removeEventListener("abort", onAbort);
+    }
+    if (pendingCreditsRefresh) {
+      const req = pendingCreditsRefresh;
+      pendingCreditsRefresh = null;
+      req.reject(new Error("Worker is shutting down"));
+    }
+    if (ipc) {
+      try {
+        await ipc.close();
+      } catch {}
+    }
+    try {
+      store.close();
+    } catch {}
     try {
       fs.closeSync(lockFd);
     } catch {}
@@ -503,10 +987,8 @@ function validateAndNormalizeRequest(cfg, kind, opts) {
 
   if (kind === "animate") {
     if (!opts.start_frame) throw new Error("start_frame is required");
-    const startFrame = path.resolve(opts.start_frame);
-    if (!fs.existsSync(startFrame)) throw new Error(`start_frame not found: ${startFrame}`);
-    const endFrame = opts.end_frame ? path.resolve(opts.end_frame) : null;
-    if (endFrame && !fs.existsSync(endFrame)) throw new Error(`end_frame not found: ${endFrame}`);
+    const startFrame = validateLocalImageFile(opts.start_frame, "start_frame");
+    const endFrame = opts.end_frame ? validateLocalImageFile(opts.end_frame, "end_frame") : null;
 
     const aspectRatio = opts.aspect_ratio || "9:16";
     if (!["16:9", "9:16"].includes(aspectRatio)) {
@@ -640,7 +1122,9 @@ export async function submitOrRunJob(cfg, kind, opts) {
       durationS: req.duration ?? null,
       aspectRatio: req.aspect_ratio,
       prompt: req.prompt,
-      attachments: req.attachments || (req.start_frame ? [req.start_frame, ...(req.end_frame ? [req.end_frame] : [])] : []),
+      attachments:
+        req.attachments ||
+        (req.start_frame ? [req.start_frame, ...(req.end_frame ? [req.end_frame] : [])] : []),
       request: req,
       requestId: opts.request_id || null,
       estimatedCredits,
@@ -730,10 +1214,12 @@ export async function getStatus(cfg, jobId = null) {
       worker_alive: runner.alive,
       worker_pid: runner.pid,
       worker_state: runner.alive ? ready?.state || "running" : "idle",
+      socket_path: cfg.socketPath,
       blocked_reason: runner.alive ? ready?.blocked_reason || null : null,
       max_running: settings.max_running,
       max_credits: settings.max_credits,
       cooldown_ms: settings.cooldown_ms,
+      idle_exit_ms: settings.idle_exit_ms,
       credits: creditsSnap?.credits ?? null,
       credits_reset_text: creditsSnap?.reset_text ?? null,
       credits_fetched_at_iso: creditsSnap?.fetched_at_iso ?? null,
@@ -846,6 +1332,13 @@ export function configureSettings(cfg, patch = {}) {
       throw new Error("cooldown_ms must be an integer between 0 and 60000");
     }
     next.cooldown_ms = n;
+  }
+  if (patch.idle_exit_ms !== undefined && patch.idle_exit_ms !== null) {
+    const n = Number.parseInt(String(patch.idle_exit_ms), 10);
+    if (!Number.isInteger(n) || n < 0 || n > 86_400_000) {
+      throw new Error("idle_exit_ms must be an integer between 0 and 86400000");
+    }
+    next.idle_exit_ms = n;
   }
   if (Object.keys(next).length > 0) {
     writeSettings(cfg, next);
