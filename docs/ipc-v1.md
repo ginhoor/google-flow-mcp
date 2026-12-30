@@ -12,11 +12,11 @@
 
 `google-flow-mcp worker` runs a single resident background process per runtime home directory:
 
-1. **Exclusive lock (`runner.lock`, mode `0600`)**: Acquired atomically via `O_CREAT | O_EXCL` (`wx`). If another live PID already holds `runner.lock`, any second `worker` invocation exits immediately without touching the socket or SQLite state.
+1. **Exclusive lock (`runner.lock`, mode `0600`)**: Written atomically to a temp file and linked via POSIX `link(2)` (eliminating 0-byte lock TOCTOU windows). Stale lock reclamation is serialized under a `.reclaim` guard with inode re-verification and a 5s grace period for fresh files. On exit, the worker verifies the on-disk inode and PID still belong to itself before unlinking.
 2. **In-process HTTP-over-UDS server (`worker.sock`, mode `0600`)**: Started immediately after acquiring `runner.lock` inside the same process that owns the SQLite queue (`queue.sqlite`) and serial Chrome CDP execution loop.
-3. **Stale socket recovery**: Only after holding `runner.lock` (confirming no live worker owns the lock), the worker checks whether `worker.sock` exists. It probes a short connect; only if the socket refuses connections (`ECONNREFUSED` / dead file) is the stale socket unlinked. If an active listener responds, startup aborts rather than clobbering it.
+3. **Stale socket recovery**: Only after holding `runner.lock`, the worker calls `lstat` on `worker.sock` and refuses to touch any non-socket path (regular file, directory, or symlink). Only a confirmed Unix socket inode whose connect probe fails (`ECONNREFUSED`) is unlinked. If an active listener responds, startup aborts rather than clobbering it.
 4. **Zero-TOCTOU permissions**: Parent directory is enforced at `0700` (excluding shared system temp roots); `process.umask(0o177)` wraps `server.listen(socketPath)` and `chmod(0o600)` is applied immediately on listen.
-5. **Atomic shutdown cleanup**: On `SIGTERM`, `SIGINT`, or idle timeout exit, the worker wakes any active long-pollers, closes the HTTP server, unlinks `worker.sock`, closes SQLite, and removes `runner.lock`.
+5. **Atomic shutdown cleanup**: On `SIGTERM`, `SIGINT`, or idle timeout exit, the worker wakes any active long-pollers, closes the HTTP server, verifies socket inode ownership before unlinking `worker.sock`, closes SQLite, and removes `runner.lock` only if still owned by this process.
 6. **Lazy Chrome launch**: Starting the worker or serving read-only / enqueue endpoints (`ensure-worker`, `GET /v1/health`, `GET /v1/credits?refresh=0`, `GET /v1/jobs*`, `POST /v1/jobs/*`, `POST /v1/jobs/:id/cancel`) **never launches Chrome**. Dedicated Chrome (`127.0.0.1:9224`) is launched on demand only when executing live generation, download/export, or `GET /v1/credits?refresh=1`.
 
 ---
@@ -83,7 +83,8 @@ google-flow-mcp ensure-worker
 - `POST` endpoints with request bodies require a JSON object (`{ ... }`). Empty bodies are permitted only on `POST /v1/jobs/:id/export` and `POST /v1/jobs/:id/cancel` (treated as `{}`).
 - **Max request body size**: `262144` bytes (256 KiB). Oversized bodies fail immediately with HTTP `413` (`payload_too_large`) and `Connection: close`.
 - **Timeouts**: `10s` header timeout, `15s` body read timeout; response timeout is disabled on the server to support `?wait_seconds=30` long-polling.
-- **Error sanitization**: Error messages and `blocked_reason` strip stack traces, email addresses (`<redacted-email>`), `Bearer` / `Authorization` / `Cookie` values, OAuth/API tokens, sensitive query strings, and local `/Users/<name>` / `/home/<name>` prefixes.
+- **Error sanitization**: Error messages and `blocked_reason` strip stack traces, email addresses (`<redacted-email>`), `Authorization` headers (`Bearer`, `Basic`, `Digest`, `Token`), `Cookie` values, OAuth/API tokens, sensitive query parameters (`token`, `key`, `api_key`, `apikey`, `sig`, `signature`, `auth`, `cookie`, `session`, `secret`, `access_token`, `refresh_token`, `id_token`, `client_secret`), and local `/Users/<name>` / `/home/<name>` prefixes. Unhandled HTTP `500` responses always return `error.code = "internal_error"` with a generic message (never raw Node.js error codes or internal details).
+- **Absolute local paths required**: All IPC file/directory inputs (`attachments`, `start_frame`, `end_frame`, `output_dir`) must be absolute paths (relative paths are rejected with `400 invalid_request` so requests never depend on the resident daemon's CWD).
 
 ### Unified Error Envelope
 
@@ -172,7 +173,7 @@ Fast pure-memory / local-state health check (`<5ms`). Never connects to or launc
 }
 ```
 
-- `state`: `"idle" | "busy" | "blocked"`.
+- `state`: `"idle" | "busy" | "blocked"` (`"busy"` whenever `active_count > 0`, `queued_count > 0`, a UI transaction is running, or a live credits refresh is in flight).
 - HTTP status is always `200` when the IPC daemon is healthy; inspect `state`, `blocked_reason`, and `credits_exhausted` for Flow availability.
 
 ---
@@ -254,11 +255,11 @@ Enqueue a direct `/video` generation job into SQLite and wake the worker loop.
 | `resolution` | `string` | No | `"720p"` | `"360p"` (1 credit/s on Omni), `"720p"` (3 credits/s on Omni). |
 | `duration` | `integer` | No | `8` | `3..15` seconds. |
 | `count` | `integer` | No | `1` | `1..4`. |
-| `attachments` | `string[]` | No | `[]` | Up to 10 existing local image file paths (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.heic`, `.heif`). |
+| `attachments` | `string[]` | No | `[]` | Up to 10 existing **absolute** local image file paths (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.heic`, `.heif`). |
 | `download_quality` | `string` | No | `"original"` | `"original"`, `"gif"`, `"360p"`, `"720p"`, `"1080p"`, `"4k"`. |
 | `max_credits` | `integer` | No | settings default (`100`) | `0..10000`. |
 | `request_id` | `string` | No | `null` | Idempotency key matching `^[a-zA-Z0-9._:-]{1,120}$`. |
-| `output_dir` | `string` | No | `<HOME>/downloads` | Local output directory path. |
+| `output_dir` | `string` | No | `<HOME>/downloads` | **Absolute** local output directory path. |
 | `timeout_s` | `integer` | No | `300` | `30..600`. |
 | `accept_upload_terms` | `boolean` | No | `true` | Auto-accept Flow upload terms modal when attaching reference images. |
 
@@ -326,8 +327,8 @@ Enqueue a direct `/animate` start-frame (and optional end-frame) video job.
 
 | Field | Type | Required | Default | Allowed / Constraints |
 | --- | --- | :---: | --- | --- |
-| `start_frame` | `string` | Yes | — | Existing regular local image file path with allowed image extension (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.heic`, `.heif`). |
-| `end_frame` | `string` | No | `null` | Optional existing regular local image file path with allowed image extension. |
+| `start_frame` | `string` | Yes | — | Existing regular **absolute** local image file path with allowed image extension (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.heic`, `.heif`). |
+| `end_frame` | `string` | No | `null` | Optional existing regular **absolute** local image file path with allowed image extension. |
 | `prompt` | `string` | No | `"Smooth natural cinematic motion transitioning cleanly between frames."` | Optional motion prompt. |
 | `model` | `string` | No | `"omni"` | `omni`, `veo-lite`, `veo-lite-lp`. |
 | `aspect_ratio` | `string` | No | `"9:16"` | `"9:16"`, `"16:9"`. |

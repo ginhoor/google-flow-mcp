@@ -9,53 +9,59 @@ import { JobStore, readSettings, writeSettings } from "./store.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export const VIDEO_MODEL_ALIASES = {
-  omni: "Omni 1.2 Flash",
-  "omni-1.2-flash": "Omni 1.2 Flash",
-  "omni-flash": "Omni 1.2 Flash",
-  "omni 1.2 flash": "Omni 1.2 Flash",
-  "veo-lite": "Veo 3.1 - Lite",
-  "veo-3.1-lite": "Veo 3.1 - Lite",
-  "veo 3.1 - lite": "Veo 3.1 - Lite",
-  "veo-lite-lp": "Veo 3.1 - Lite [Lower Priority]",
-  "veo-3.1-lite-lp": "Veo 3.1 - Lite [Lower Priority]",
-  "veo 3.1 - lite [lower priority]": "Veo 3.1 - Lite [Lower Priority]",
-};
+export const VIDEO_MODEL_ALIASES = Object.freeze(
+  Object.assign(Object.create(null), {
+    omni: "Omni 1.2 Flash",
+    "omni-1.2-flash": "Omni 1.2 Flash",
+    "omni-flash": "Omni 1.2 Flash",
+    "omni 1.2 flash": "Omni 1.2 Flash",
+    "veo-lite": "Veo 3.1 - Lite",
+    "veo-3.1-lite": "Veo 3.1 - Lite",
+    "veo 3.1 - lite": "Veo 3.1 - Lite",
+    "veo-lite-lp": "Veo 3.1 - Lite [Lower Priority]",
+    "veo-3.1-lite-lp": "Veo 3.1 - Lite [Lower Priority]",
+    "veo 3.1 - lite [lower priority]": "Veo 3.1 - Lite [Lower Priority]",
+  })
+);
 
-export const IMAGE_MODEL_ALIASES = {
-  "nano-banana-3": "Nano Banana 3",
-  nb3: "Nano Banana 3",
-  "nano banana 3": "Nano Banana 3",
-  "nano-banana-2.1": "Nano Banana 2.1",
-  "nb2.1": "Nano Banana 2.1",
-  "nano banana 2.1": "Nano Banana 2.1",
-  "nano-banana-2-lite": "Nano Banana 2 Lite",
-  "nb2-lite": "Nano Banana 2 Lite",
-  "nano banana 2 lite": "Nano Banana 2 Lite",
-};
+export const IMAGE_MODEL_ALIASES = Object.freeze(
+  Object.assign(Object.create(null), {
+    "nano-banana-3": "Nano Banana 3",
+    nb3: "Nano Banana 3",
+    "nano banana 3": "Nano Banana 3",
+    "nano-banana-2.1": "Nano Banana 2.1",
+    "nb2.1": "Nano Banana 2.1",
+    "nano banana 2.1": "Nano Banana 2.1",
+    "nano-banana-2-lite": "Nano Banana 2 Lite",
+    "nb2-lite": "Nano Banana 2 Lite",
+    "nano banana 2 lite": "Nano Banana 2 Lite",
+  })
+);
 
-export const THINKING_ALIASES = {
-  low: { zh: "低", en: "Low" },
-  medium: { zh: "中", en: "Medium" },
-  high: { zh: "高", en: "High" },
-  "低": { zh: "低", en: "Low" },
-  "中": { zh: "中", en: "Medium" },
-  "高": { zh: "高", en: "High" },
-};
+export const THINKING_ALIASES = Object.freeze(
+  Object.assign(Object.create(null), {
+    low: { zh: "低", en: "Low" },
+    medium: { zh: "中", en: "Medium" },
+    high: { zh: "高", en: "High" },
+    "低": { zh: "低", en: "Low" },
+    "中": { zh: "中", en: "Medium" },
+    "高": { zh: "高", en: "High" },
+  })
+);
 
 export function resolveModelLabel(model = "omni") {
   const key = String(model || "omni").trim().toLowerCase();
-  return VIDEO_MODEL_ALIASES[key] || String(model);
+  return Object.hasOwn(VIDEO_MODEL_ALIASES, key) ? VIDEO_MODEL_ALIASES[key] : String(model);
 }
 
 export function resolveImageModelLabel(model = "nano-banana-3") {
   const key = String(model || "nano-banana-3").trim().toLowerCase();
-  return IMAGE_MODEL_ALIASES[key] || String(model);
+  return Object.hasOwn(IMAGE_MODEL_ALIASES, key) ? IMAGE_MODEL_ALIASES[key] : String(model);
 }
 
 export function resolveThinkingLabels(level = "medium") {
   const key = String(level || "medium").trim().toLowerCase();
-  return THINKING_ALIASES[key] || THINKING_ALIASES.medium;
+  return Object.hasOwn(THINKING_ALIASES, key) ? THINKING_ALIASES[key] : THINKING_ALIASES.medium;
 }
 
 export function durationToSliderIndex(durationS) {

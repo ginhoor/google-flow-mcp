@@ -8,9 +8,18 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { getConfig } from "../src/config.mjs";
 import { JobStore, writeCreditsSnapshot } from "../src/store.mjs";
-import { ipcRequest, sanitizeErrorText } from "../src/ipc.mjs";
+import { ipcRequest, prepareUnixSocket, sanitizeErrorText } from "../src/ipc.mjs";
 import { readImageDimensions } from "../src/media.mjs";
-import { runWorkerLoop } from "../src/worker.mjs";
+import {
+  resolveImageModelLabel,
+  resolveModelLabel,
+  resolveThinkingLabels,
+} from "../src/driver.mjs";
+import {
+  acquireRunnerLock,
+  releaseRunnerLock,
+  runWorkerLoop,
+} from "../src/worker.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_SCRIPT = path.resolve(__dirname, "..", "bin", "google-flow-mcp.mjs");
@@ -291,7 +300,7 @@ test("concurrent request_id idempotency, conflict 409, credits_exhausted 429, an
 
     const jobId = replies[0].data.job_id;
 
-    // Same request_id with different prompt -> 409 idempotency_conflict
+    // Same request_id with different prompt -> 409 idempotency_conflict (retryable MUST be false!)
     const conflict = await ipcRequest(sock, {
       method: "POST",
       path: "/v1/jobs/video",
@@ -300,6 +309,7 @@ test("concurrent request_id idempotency, conflict 409, credits_exhausted 429, an
     assert.equal(conflict.status, 409);
     assert.equal(conflict.data.ok, false);
     assert.equal(conflict.data.error.code, "idempotency_conflict");
+    assert.equal(conflict.data.error.retryable, false);
     assert.equal(conflict.data.error.details.existing_job_id, jobId);
 
     // Same request_id on different kind (/image) -> 409 idempotency_conflict
@@ -1185,6 +1195,494 @@ test("active UDS long-poll request prevents premature idle exit until request co
     assert.deepEqual(res, { exited: true });
     assert.equal(fs.existsSync(sock), false);
     worker = null;
+  } finally {
+    if (worker) {
+      worker.stop();
+      await worker.loopPromise;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// === Audit Round 1 Regression Tests (P1-1..P1-5, P2-1..P2-4) ===
+
+test("[P1-1] acquireRunnerLock protects 0-byte/live locks and releaseRunnerLock verifies inode ownership", () => {
+  const { dir, cfg } = makeIsolatedEnv();
+  try {
+    fs.mkdirSync(cfg.home, { recursive: true, mode: 0o700 });
+
+    // 1. Fresh 0-byte runner.lock MUST NOT be unlinked (0-byte TOCTOU protection)
+    fs.writeFileSync(cfg.runnerLockPath, "", { mode: 0o600 });
+    assert.equal(acquireRunnerLock(cfg), null);
+    assert.equal(fs.existsSync(cfg.runnerLockPath), true);
+
+    // 2. Stale 0-byte runner.lock past grace period IS safely reclaimed atomically
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(cfg.runnerLockPath, past, past);
+    const lock1 = acquireRunnerLock(cfg, { corruptGraceMs: 5000 });
+    assert.ok(lock1 && Number.isInteger(lock1.ino));
+    const lockJson = JSON.parse(fs.readFileSync(cfg.runnerLockPath, "utf-8"));
+    assert.equal(lockJson.pid, process.pid);
+
+    // 3. Second concurrent acquisition while live lock exists returns null and preserves lock
+    assert.equal(acquireRunnerLock(cfg), null);
+    assert.equal(fs.lstatSync(cfg.runnerLockPath).ino, lock1.ino);
+
+    // 4. If runner.lock on disk is replaced by a different inode, releaseRunnerLock(oldLock) MUST NOT unlink it
+    const replacementPath = path.join(cfg.home, "replacement.lock");
+    fs.writeFileSync(
+      replacementPath,
+      JSON.stringify({ pid: process.pid + 1, startedAt: Date.now() }),
+      { mode: 0o600 }
+    );
+    fs.renameSync(replacementPath, cfg.runnerLockPath);
+    const newIno = fs.lstatSync(cfg.runnerLockPath).ino;
+    assert.notEqual(newIno, lock1.ino);
+
+    const unlinkedWrong = releaseRunnerLock(cfg, lock1);
+    assert.equal(unlinkedWrong, false);
+    assert.equal(fs.existsSync(cfg.runnerLockPath), true);
+    assert.equal(fs.lstatSync(cfg.runnerLockPath).ino, newIno);
+
+    // 5. Reclaim a dead-PID lock cleanly and release own lock
+    fs.writeFileSync(
+      cfg.runnerLockPath,
+      JSON.stringify({ pid: 999999, startedAt: Date.now() - 1000 }),
+      { mode: 0o600 }
+    );
+    const lock2 = acquireRunnerLock(cfg);
+    assert.ok(lock2);
+    assert.equal(releaseRunnerLock(cfg, lock2), true);
+    assert.equal(fs.existsSync(cfg.runnerLockPath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[P1-2] prepareUnixSocket refuses to unlink regular files, directories, and symlinks", async () => {
+  const { dir } = makeIsolatedEnv();
+  try {
+    // 1. Regular file must NEVER be unlinked
+    const victimFile = path.join(dir, "victim.txt");
+    fs.writeFileSync(victimFile, "do not delete me");
+    await assert.rejects(() => prepareUnixSocket(victimFile), /non-socket/i);
+    assert.equal(fs.existsSync(victimFile), true);
+    assert.equal(fs.readFileSync(victimFile, "utf-8"), "do not delete me");
+
+    // 2. Directory must NEVER be unlinked
+    const victimDir = path.join(dir, "victim-dir");
+    fs.mkdirSync(victimDir);
+    await assert.rejects(() => prepareUnixSocket(victimDir), /non-socket/i);
+    assert.equal(fs.existsSync(victimDir), true);
+
+    // 3. Symlink (even to a missing/socket target) must NEVER be unlinked
+    const symlinkPath = path.join(dir, "link.sock");
+    fs.symlinkSync(victimFile, symlinkPath);
+    await assert.rejects(() => prepareUnixSocket(symlinkPath), /non-socket/i);
+    assert.equal(fs.lstatSync(symlinkPath).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(victimFile), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[P1-3 & P1-4] prototype-chain model/thinking aliases return 400 and unexpected 500 never leaks Node error codes", async () => {
+  const { dir, sock, cfg } = makeIsolatedEnv();
+  let worker = null;
+  try {
+    // Direct driver alias helper checks against Object.prototype keys
+    assert.equal(resolveModelLabel("constructor"), "constructor");
+    assert.equal(resolveImageModelLabel("__proto__"), "__proto__");
+    assert.deepEqual(resolveThinkingLabels("constructor"), { zh: "中", en: "Medium" });
+
+    worker = await startInProcessWorker(cfg);
+
+    // Prototype keys on /video, /image, /animate MUST be rejected with 400 invalid_request
+    for (const badModel of ["constructor", "__proto__", "toString", "valueOf"]) {
+      const vidRes = await ipcRequest(sock, {
+        method: "POST",
+        path: "/v1/jobs/video",
+        body: { prompt: "hello", model: badModel },
+      });
+      assert.equal(vidRes.status, 400, `Expected 400 for video model=${badModel}`);
+      assert.equal(vidRes.data.error.code, "invalid_request");
+
+      const imgRes = await ipcRequest(sock, {
+        method: "POST",
+        path: "/v1/jobs/image",
+        body: { prompt: "hello", model: badModel },
+      });
+      assert.equal(imgRes.status, 400, `Expected 400 for image model=${badModel}`);
+      assert.equal(imgRes.data.error.code, "invalid_request");
+    }
+
+    for (const badThinking of ["constructor", "__proto__", "toString"]) {
+      const thinkRes = await ipcRequest(sock, {
+        method: "POST",
+        path: "/v1/jobs/image",
+        body: { prompt: "hello", thinking: badThinking },
+      });
+      assert.equal(thinkRes.status, 400, `Expected 400 for thinking=${badThinking}`);
+      assert.equal(thinkRes.data.error.code, "invalid_request");
+    }
+
+    // Unexpected Node error (e.g. ERR_INVALID_ARG_TYPE) MUST map to 500 internal_error with safe message
+    const origProtoList = JobStore.prototype.listJobs;
+    JobStore.prototype.listJobs = () => {
+      const err = new TypeError("Secret internal failure at /Users/bob/db.sqlite");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    };
+    try {
+      const errRes = await ipcRequest(sock, { method: "GET", path: "/v1/jobs" });
+      assert.equal(errRes.status, 500);
+      assert.equal(errRes.data.ok, false);
+      assert.equal(errRes.data.error.code, "internal_error");
+      assert.equal(errRes.data.error.message, "Internal server error");
+      assert.equal(errRes.data.error.retryable, true);
+      assert.deepEqual(errRes.data.error.details, {});
+    } finally {
+      JobStore.prototype.listJobs = origProtoList;
+    }
+  } finally {
+    if (worker) {
+      worker.stop();
+      await worker.loopPromise;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[P1-5] force-canceled export and download jobs cannot be overwritten back to done or error", async () => {
+  const { dir, sock, cfg } = makeIsolatedEnv();
+  let worker = null;
+  try {
+    writeCreditsSnapshot(cfg, { credits: 500, reset_text: "1月1日00:00", plan_tier: "ULTRA" });
+
+    const seed = new JobStore(cfg);
+    const doneVideo = seed.createJob({
+      kind: "video",
+      model: "Omni 1.2 Flash",
+      resolution: "720p",
+      durationS: 8,
+      aspectRatio: "16:9",
+      prompt: "Source clip for cancel-during-export",
+      estimatedCredits: 24,
+      initialState: "done",
+    });
+    seed.updateJob(doneVideo.id, {
+      clip_urls_json: JSON.stringify(["https://flow.google.com/project/p1/edit/t-cancel"]),
+      output_paths_json: JSON.stringify([path.join(dir, "base.mp4")]),
+      result_json: JSON.stringify({ job_id: doneVideo.id, kind: "video", state: "done", downloads: [] }),
+    });
+
+    const runningVideo = seed.createJob({
+      kind: "video",
+      model: "Omni 1.2 Flash",
+      resolution: "720p",
+      durationS: 8,
+      aspectRatio: "16:9",
+      prompt: "Running clip for cancel-during-download",
+      estimatedCredits: 24,
+      initialState: "running",
+    });
+    seed.updateJob(runningVideo.id, {
+      chat_url: "https://flow.google.com/project/p1/chat/c-dl-cancel",
+    });
+    seed.close();
+
+    let exportStarted;
+    const exportStartedP = new Promise((r) => (exportStarted = r));
+    let releaseExport;
+    const exportGate = new Promise((r) => (releaseExport = r));
+
+    let dlStarted;
+    const dlStartedP = new Promise((r) => (dlStarted = r));
+    let releaseDl;
+    const dlGate = new Promise((r) => (releaseDl = r));
+
+    let exportCallIdx = 0;
+
+    worker = await startInProcessWorker(cfg, {
+      driverOps: {
+        isChromeRunning: async () => ({ running: true }),
+        launchChrome: async () => ({ launched: false }),
+        withCDP: async (_url, fn) => fn({}),
+        ensureProjectReady: async () => "https://flow.google.com/project/p1",
+        readLiveCredits: async () => ({ credits: 500, reset_text: "1月1日00:00", plan_tier: "ULTRA" }),
+        pollChatState: async () => ({
+          status: "ready_to_download",
+          tiles: [{ tileId: "t1", src: "blob:1" }],
+        }),
+        downloadChatOutputs: async () => {
+          dlStarted();
+          await dlGate;
+          const outFile = path.join(dir, "dl_after_cancel.mp4");
+          fs.writeFileSync(outFile, Buffer.from("video-bytes"));
+          return {
+            downloads: [{ path: outFile, bytes: 11 }],
+            clipUrls: ["https://flow.google.com/project/p1/edit/t1"],
+          };
+        },
+        exportClip: async (_cdp, _cfg, job) => {
+          exportCallIdx++;
+          if (exportCallIdx === 1) {
+            exportStarted();
+            await exportGate;
+            const outFile = path.join(dir, "export_after_cancel.mp4");
+            fs.writeFileSync(outFile, Buffer.from("4k-bytes"));
+            return { clip_url: job.request.clip_url, quality: "4k", path: outFile };
+          }
+          // Second export fails after force-cancel
+          await sleep(60);
+          throw new Error("simulated export crash after cancel");
+        },
+      },
+    });
+
+    // 1. Force-cancel video job while inside downloadChatOutputs -> must remain canceled!
+    await dlStartedP;
+    const cancelDl = await ipcRequest(sock, {
+      method: "POST",
+      path: `/v1/jobs/${runningVideo.id}/cancel`,
+      body: { force: true },
+    });
+    assert.equal(cancelDl.status, 200);
+    assert.equal(cancelDl.data.state, "canceled");
+    releaseDl();
+    await sleep(80);
+    const afterDl = await ipcRequest(sock, { method: "GET", path: `/v1/jobs/${runningVideo.id}` });
+    assert.equal(afterDl.data.state, "canceled");
+    assert.equal(afterDl.data.error, "force_canceled");
+
+    // 2. Force-cancel export job while inside exportClip -> must remain canceled & NOT append to source job!
+    const exp1 = await ipcRequest(sock, {
+      method: "POST",
+      path: `/v1/jobs/${doneVideo.id}/export`,
+      body: { quality: "4k" },
+    });
+    assert.equal(exp1.status, 202);
+    await exportStartedP;
+    const cancelExp1 = await ipcRequest(sock, {
+      method: "POST",
+      path: `/v1/jobs/${exp1.data.job_id}/cancel`,
+      body: { force: true },
+    });
+    assert.equal(cancelExp1.data.state, "canceled");
+    releaseExport();
+    await sleep(100);
+
+    const afterExp1 = await ipcRequest(sock, { method: "GET", path: `/v1/jobs/${exp1.data.job_id}` });
+    assert.equal(afterExp1.data.state, "canceled");
+    assert.equal(afterExp1.data.error, "force_canceled");
+
+    const sourceAfter = await ipcRequest(sock, { method: "GET", path: `/v1/jobs/${doneVideo.id}` });
+    assert.equal(sourceAfter.data.exports.length, 0, "Canceled export must not append to source job");
+
+    // 3. Force-cancel second export whose exportClip rejects -> must stay canceled (not overwritten to error)!
+    const exp2 = await ipcRequest(sock, {
+      method: "POST",
+      path: `/v1/jobs/${doneVideo.id}/export`,
+      body: { quality: "1080p" },
+    });
+    assert.equal(exp2.status, 202);
+    await sleep(20);
+    await ipcRequest(sock, {
+      method: "POST",
+      path: `/v1/jobs/${exp2.data.job_id}/cancel`,
+      body: { force: true },
+    });
+    await sleep(120);
+    const afterExp2 = await ipcRequest(sock, { method: "GET", path: `/v1/jobs/${exp2.data.job_id}` });
+    assert.equal(afterExp2.data.state, "canceled");
+    assert.equal(afterExp2.data.error, "force_canceled");
+  } finally {
+    if (worker) {
+      worker.stop();
+      await worker.loopPromise;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[P2-1, P2-2, P2-3, P2-4] Basic Auth redaction, relative path rejection, timer catch, health/busy/URL/recovery alignment", async () => {
+  const { dir, sock, cfg } = makeIsolatedEnv();
+  let worker = null;
+  try {
+    // [P2-1] Basic/Digest/Token Auth & extended query params redaction
+    const authDirty =
+      "Header Authorization: Basic dXNlcjpwYXNz failed; Authorization: Digest resp123; " +
+      "Authorization: Token tok_abc12345; standalone Basic YWJjZGVmZ2hp; " +
+      "url https://x.test?api_key=k1&apikey=k2&refresh_token=rt3&id_token=it4&client_secret=cs5";
+    const authClean = sanitizeErrorText(authDirty);
+    for (const secret of [
+      "dXNlcjpwYXNz",
+      "resp123",
+      "tok_abc12345",
+      "YWJjZGVmZ2hp",
+      "k1",
+      "k2",
+      "rt3",
+      "it4",
+      "cs5",
+    ]) {
+      assert.ok(!authClean.includes(secret), `Secret leaked in sanitizeErrorText: ${secret}`);
+    }
+
+    // [P2-4] recoverInterrupted handles non-export downloading with & without chat_url + export downloading
+    const recStore = new JobStore(cfg);
+    const dlWithChat = recStore.createJob({ kind: "video", prompt: "dl with chat", initialState: "downloading" });
+    recStore.updateJob(dlWithChat.id, { chat_url: "https://flow.google.com/project/p1/chat/c-dl" });
+    const dlNoChat = recStore.createJob({ kind: "video", prompt: "dl no chat", initialState: "downloading" });
+    const dlExport = recStore.createJob({ kind: "export", prompt: "exp dl", initialState: "downloading" });
+    const recoveredCount = recStore.recoverInterrupted();
+    assert.equal(recoveredCount, 3);
+    assert.equal(recStore.getJob(dlWithChat.id).state, "running");
+    assert.equal(recStore.getJob(dlNoChat.id).state, "unconfirmed");
+    assert.equal(recStore.getJob(dlExport.id).state, "error");
+    assert.equal(recStore.getJob(dlExport.id).error, "export_interrupted_retryable");
+    // Clear running job before starting worker so we control state cleanly
+    recStore.updateJob(dlWithChat.id, { state: "done", clip_urls_json: JSON.stringify(["https://flow.google.com/project/p1/edit/t1"]) });
+    recStore.close();
+
+    writeCreditsSnapshot(cfg, { credits: 500, reset_text: "1月1日00:00", plan_tier: "ULTRA" });
+    const validPng = writeMinimalPng(path.join(dir, "frame.png"), 32, 32);
+
+    // Pause dispatch so queued job stays queued while we inspect /v1/health & /v1/credits
+    let releaseDispatch;
+    const dispatchGate = new Promise((r) => (releaseDispatch = r));
+
+    worker = await startInProcessWorker(cfg, {
+      driverOps: {
+        isChromeRunning: async () => ({ running: true }),
+        launchChrome: async () => ({ launched: false }),
+        withCDP: async (_url, fn) => {
+          await dispatchGate;
+          return fn({});
+        },
+        ensureProjectReady: async () => "https://flow.google.com/project/p1",
+        readLiveCredits: async () => ({ credits: 500, reset_text: "1月1日00:00", plan_tier: "ULTRA" }),
+        submitJobInNewChat: async () => ({
+          chatUrl: "https://flow.google.com/project/p1/chat/c-q",
+          estimatedCredits: 24,
+        }),
+        pollChatState: async () => ({ status: "running", progressText: "10%" }),
+      },
+    });
+
+    // [P2-2] Relative paths rejected with 400 invalid_request across all endpoints
+    const relOut = await ipcRequest(sock, {
+      method: "POST",
+      path: "/v1/jobs/video",
+      body: { prompt: "hello", output_dir: "./relative-out" },
+    });
+    assert.equal(relOut.status, 400);
+    assert.equal(relOut.data.error.code, "invalid_request");
+
+    const relAttach = await ipcRequest(sock, {
+      method: "POST",
+      path: "/v1/jobs/video",
+      body: { prompt: "hello", attachments: ["./frame.png"] },
+    });
+    assert.equal(relAttach.status, 400);
+
+    const relStart = await ipcRequest(sock, {
+      method: "POST",
+      path: "/v1/jobs/animate",
+      body: { start_frame: "./frame.png" },
+    });
+    assert.equal(relStart.status, 400);
+
+    const relEnd = await ipcRequest(sock, {
+      method: "POST",
+      path: "/v1/jobs/animate",
+      body: { start_frame: validPng, end_frame: "../frame.png" },
+    });
+    assert.equal(relEnd.status, 400);
+
+    const relExportOut = await ipcRequest(sock, {
+      method: "POST",
+      path: `/v1/jobs/${dlWithChat.id}/export`,
+      body: { quality: "4k", output_dir: "relative-dir" },
+    });
+    assert.equal(relExportOut.status, 400);
+
+    // [P2-4] Malformed req.url returns 400 invalid_request (not 500)
+    const malformedUrlRes = await ipcRequest(sock, {
+      method: "GET",
+      path: "http://[invalid-host]/v1/health",
+    });
+    assert.equal(malformedUrlRes.status, 400);
+    assert.equal(malformedUrlRes.data.error.code, "invalid_request");
+
+    // [P2-4] Queued job => GET /v1/health reports state === "busy" AND credits?refresh=1 returns full busy details
+    const queuedRes = await ipcRequest(sock, {
+      method: "POST",
+      path: "/v1/jobs/video",
+      body: { prompt: "Queued busy health check", duration: 8 },
+    });
+    assert.equal(queuedRes.status, 202);
+
+    const busyHealth = await ipcRequest(sock, { method: "GET", path: "/v1/health" });
+    assert.equal(busyHealth.status, 200);
+    assert.equal(busyHealth.data.state, "busy");
+    assert.equal(busyHealth.data.queued_count, 1);
+
+    const busyCredits = await ipcRequest(sock, { method: "GET", path: "/v1/credits?refresh=1" });
+    assert.equal(busyCredits.status, 409);
+    assert.equal(busyCredits.data.error.code, "busy");
+    assert.equal(busyCredits.data.error.retryable, true);
+    assert.equal(busyCredits.data.error.details.worker_state, "busy");
+    assert.equal(busyCredits.data.error.details.queued_count, 1);
+    assert.equal(busyCredits.data.error.details.active_count, 0);
+    assert.equal(busyCredits.data.error.details.cached.credits, 500);
+
+    // [P2-3] Long-poll checkNow timer exception is caught cleanly without crashing daemon
+    const origGetJob = JobStore.prototype.getJob;
+    let shouldThrowNext = false;
+    JobStore.prototype.getJob = function patchedGetJob(...args) {
+      if (shouldThrowNext) {
+        shouldThrowNext = false;
+        const e = new Error("Simulated transient SQLite error");
+        e.code = "ERR_SQLITE_ERROR";
+        throw e;
+      }
+      return origGetJob.apply(this, args);
+    };
+    try {
+      const lpPromise = ipcRequest(sock, {
+        method: "GET",
+        path: `/v1/jobs/${queuedRes.data.job_id}?wait_seconds=5`,
+        timeoutMs: 6000,
+      });
+      // Wait for waiter to register
+      const regDeadline = Date.now() + 1000;
+      while (worker.ipc.getStats().activeWaiters < 1 && Date.now() < regDeadline) {
+        await sleep(10);
+      }
+      assert.equal(worker.ipc.getStats().activeWaiters, 1);
+      shouldThrowNext = true;
+      worker.ipc.notifyWaiters(queuedRes.data.job_id);
+      const lpRes = await lpPromise;
+      assert.equal(lpRes.status, 500);
+      assert.equal(lpRes.data.error.code, "internal_error");
+      assert.equal(lpRes.data.error.message, "Internal server error");
+      assert.equal(worker.ipc.getStats().activeWaiters, 0);
+    } finally {
+      JobStore.prototype.getJob = origGetJob;
+    }
+
+    // Worker survived the timer exception and still serves requests cleanly
+    const stillAlive = await ipcRequest(sock, { method: "GET", path: "/v1/health" });
+    assert.equal(stillAlive.status, 200);
+
+    // Cancel queued job and release dispatch gate
+    await ipcRequest(sock, {
+      method: "POST",
+      path: `/v1/jobs/${queuedRes.data.job_id}/cancel`,
+      body: { force: true },
+    });
+    releaseDispatch();
   } finally {
     if (worker) {
       worker.stop();

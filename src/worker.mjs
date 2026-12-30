@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -61,51 +62,212 @@ export function isProcessAlive(pid) {
   }
 }
 
+const LOCK_CORRUPT_GRACE_MS = 5000;
+const RECLAIM_STALE_MS = 5000;
+
+function inspectRunnerLock(cfg, { corruptGraceMs = LOCK_CORRUPT_GRACE_MS } = {}) {
+  let stat;
+  try {
+    stat = fs.lstatSync(cfg.runnerLockPath);
+  } catch (err) {
+    if (err.code === "ENOENT") return { status: "missing" };
+    throw err;
+  }
+  if (!stat.isFile()) {
+    return { status: "non_file", ino: stat.ino };
+  }
+  let raw = "";
+  try {
+    raw = fs.readFileSync(cfg.runnerLockPath, "utf-8");
+  } catch (err) {
+    if (err.code === "ENOENT") return { status: "missing" };
+    return { status: "corrupt_fresh", ino: stat.ino };
+  }
+  try {
+    const info = JSON.parse(raw);
+    if (Number.isInteger(info?.pid) && info.pid > 0) {
+      if (isProcessAlive(info.pid)) {
+        return {
+          status: "alive",
+          pid: info.pid,
+          startedAt: info.startedAt || null,
+          socketPath: info.socketPath || cfg.socketPath,
+          ino: stat.ino,
+        };
+      }
+      return {
+        status: "dead",
+        pid: info.pid,
+        startedAt: info.startedAt || null,
+        socketPath: info.socketPath || cfg.socketPath,
+        ino: stat.ino,
+      };
+    }
+  } catch {}
+  const ageMs = Date.now() - stat.mtimeMs;
+  if (ageMs < corruptGraceMs) {
+    return { status: "corrupt_fresh", ino: stat.ino, ageMs };
+  }
+  return { status: "corrupt_stale", ino: stat.ino, ageMs };
+}
+
 export function getRunnerStatus(cfg) {
   try {
-    if (!fs.existsSync(cfg.runnerLockPath)) {
-      return { alive: false, pid: null, startedAt: null, socketPath: cfg.socketPath };
+    const inspected = inspectRunnerLock(cfg);
+    if (inspected.status === "alive") {
+      return {
+        alive: true,
+        pid: inspected.pid,
+        startedAt: inspected.startedAt,
+        socketPath: inspected.socketPath,
+      };
     }
-    const info = JSON.parse(fs.readFileSync(cfg.runnerLockPath, "utf-8"));
-    const alive = isProcessAlive(info?.pid);
-    return {
-      alive,
-      pid: alive ? info.pid : null,
-      startedAt: info?.startedAt || null,
-      socketPath: info?.socketPath || cfg.socketPath,
-    };
+    return { alive: false, pid: null, startedAt: null, socketPath: cfg.socketPath };
   } catch {
     return { alive: false, pid: null, startedAt: null, socketPath: cfg.socketPath };
   }
 }
 
-function acquireRunnerLock(cfg) {
+export function acquireRunnerLock(cfg, { corruptGraceMs = LOCK_CORRUPT_GRACE_MS } = {}) {
   ensureRuntimeDirs(cfg);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const payload = JSON.stringify({
+    pid: process.pid,
+    version: WORKER_VERSION,
+    startedAt: Date.now(),
+    socketPath: cfg.socketPath,
+  });
+  const tmpLockPath = path.join(
+    cfg.home,
+    `runner.lock.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`
+  );
+  fs.writeFileSync(tmpLockPath, payload, { mode: 0o600, flag: "wx" });
+  let lockFd = fs.openSync(tmpLockPath, "r");
+  const myIno = fs.fstatSync(lockFd).ino;
+
+  const cleanupTmp = (closeFd) => {
     try {
-      const fd = fs.openSync(cfg.runnerLockPath, "wx", 0o600);
-      fs.writeFileSync(
-        fd,
-        JSON.stringify({
-          pid: process.pid,
-          version: WORKER_VERSION,
-          startedAt: Date.now(),
-          socketPath: cfg.socketPath,
-        })
-      );
-      return fd;
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      const st = getRunnerStatus(cfg);
-      if (st.alive) {
-        return null;
-      }
+      fs.unlinkSync(tmpLockPath);
+    } catch {}
+    if (closeFd && lockFd !== null) {
       try {
-        fs.unlinkSync(cfg.runnerLockPath);
+        fs.closeSync(lockFd);
       } catch {}
+      lockFd = null;
     }
+  };
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.linkSync(tmpLockPath, cfg.runnerLockPath);
+        cleanupTmp(false);
+        return { fd: lockFd, ino: myIno, pid: process.pid, path: cfg.runnerLockPath };
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
+        const cur = inspectRunnerLock(cfg, { corruptGraceMs });
+        if (cur.status === "missing") {
+          continue;
+        }
+        if (
+          cur.status === "alive" ||
+          cur.status === "corrupt_fresh" ||
+          cur.status === "non_file"
+        ) {
+          cleanupTmp(true);
+          return null;
+        }
+
+        // Reclaim dead or stale-corrupt lock strictly under an exclusive .reclaim guard
+        const reclaimPath = `${cfg.runnerLockPath}.reclaim`;
+        let reclaimFd = null;
+        try {
+          reclaimFd = fs.openSync(reclaimPath, "wx", 0o600);
+        } catch (rErr) {
+          if (rErr.code !== "EEXIST") throw rErr;
+          try {
+            const rStat = fs.lstatSync(reclaimPath);
+            if (Date.now() - rStat.mtimeMs > RECLAIM_STALE_MS) {
+              fs.unlinkSync(reclaimPath);
+              continue;
+            }
+          } catch {}
+          cleanupTmp(true);
+          return null;
+        }
+
+        try {
+          const verify = inspectRunnerLock(cfg, { corruptGraceMs });
+          if (verify.status === "missing") {
+            fs.linkSync(tmpLockPath, cfg.runnerLockPath);
+            cleanupTmp(false);
+            return { fd: lockFd, ino: myIno, pid: process.pid, path: cfg.runnerLockPath };
+          }
+          if (
+            (verify.status === "dead" || verify.status === "corrupt_stale") &&
+            verify.ino === cur.ino
+          ) {
+            const tombstone = path.join(
+              cfg.home,
+              `runner.lock.stale.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
+            );
+            try {
+              fs.renameSync(cfg.runnerLockPath, tombstone);
+              try {
+                fs.unlinkSync(tombstone);
+              } catch {}
+            } catch (renErr) {
+              if (renErr.code !== "ENOENT") throw renErr;
+            }
+            fs.linkSync(tmpLockPath, cfg.runnerLockPath);
+            cleanupTmp(false);
+            return { fd: lockFd, ino: myIno, pid: process.pid, path: cfg.runnerLockPath };
+          }
+          cleanupTmp(true);
+          return null;
+        } finally {
+          try {
+            fs.closeSync(reclaimFd);
+          } catch {}
+          try {
+            fs.unlinkSync(reclaimPath);
+          } catch {}
+        }
+      }
+    }
+    cleanupTmp(true);
+    return null;
+  } catch (err) {
+    cleanupTmp(true);
+    throw err;
   }
-  return null;
+}
+
+export function releaseRunnerLock(cfg, lock) {
+  if (!lock) return false;
+  let unlinked = false;
+  try {
+    const curStat = fs.lstatSync(cfg.runnerLockPath);
+    if (curStat.isFile() && curStat.ino === lock.ino) {
+      let pidMatches = true;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfg.runnerLockPath, "utf-8"));
+        pidMatches = parsed?.pid === lock.pid;
+      } catch {}
+      if (pidMatches) {
+        fs.unlinkSync(cfg.runnerLockPath);
+        unlinked = true;
+      }
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      // ignore cleanup errors on shutdown
+    }
+  } finally {
+    try {
+      if (typeof lock.fd === "number") fs.closeSync(lock.fd);
+    } catch {}
+  }
+  return unlinked;
 }
 
 async function probeWorkerHealth(socketPath, timeoutMs = 250) {
@@ -297,8 +459,8 @@ export async function runWorkerLoop(cfg, options = {}) {
     driverOps: customDriverOps = null,
   } = options;
 
-  const lockFd = acquireRunnerLock(cfg);
-  if (lockFd === null) {
+  const lock = acquireRunnerLock(cfg);
+  if (lock === null) {
     return { alreadyRunning: true };
   }
 
@@ -592,7 +754,7 @@ export async function runWorkerLoop(cfg, options = {}) {
               if (poll.status === "credits_exhausted") {
                 const fresh = await ops.readLiveCredits(cdp, cfg);
                 lastCreditsRefreshAt = Date.now();
-                store.updateJob(job.id, { state: "error", error: poll.error });
+                store.updateJobIfNotTerminal(job.id, { state: "error", error: poll.error });
                 ipc?.notifyWaiters(job.id);
                 if (fresh && fresh.credits !== null) {
                   const drained = store.failUnaffordableQueuedJobs(fresh.credits, fresh.reset_text);
@@ -603,18 +765,19 @@ export async function runWorkerLoop(cfg, options = {}) {
               }
 
               if (poll.status === "failed") {
-                store.updateJob(job.id, { state: "error", error: poll.error });
+                store.updateJobIfNotTerminal(job.id, { state: "error", error: poll.error });
                 ipc?.notifyWaiters(job.id);
                 logWorker(cfg, `Job ${job.id} failed: ${poll.error}`);
                 continue;
               }
 
               if (poll.status === "ready_to_download") {
-                store.updateJob(job.id, {
+                const { updated: enteredDl } = store.updateJobIfNotTerminal(job.id, {
                   state: "downloading",
                   progress_text: "downloading",
                   last_activity_at: Date.now(),
                 });
+                if (!enteredDl) continue;
                 writeReady("busy");
                 ipc?.notifyWaiters(job.id);
                 try {
@@ -626,6 +789,14 @@ export async function runWorkerLoop(cfg, options = {}) {
                   );
                   const fresh = await ops.readLiveCredits(cdp, cfg);
                   lastCreditsRefreshAt = Date.now();
+                  const latestBeforeDone = store.getJob(job.id);
+                  if (!latestBeforeDone || TERMINAL_STATES.has(latestBeforeDone.state)) {
+                    logWorker(
+                      cfg,
+                      `Skipping download completion write for terminal job ${job.id} (state=${latestBeforeDone?.state})`
+                    );
+                    continue;
+                  }
                   const outputPaths = downloads.map((d) => d.path);
                   const firstPreview =
                     downloads.find((d) => d.preview?.preview_path)?.preview?.preview_path ||
@@ -647,7 +818,7 @@ export async function runWorkerLoop(cfg, options = {}) {
                     reset_text: fresh?.reset_text ?? null,
                     downloads,
                   };
-                  store.updateJob(job.id, {
+                  const { updated } = store.updateJobIfNotTerminal(job.id, {
                     state: "done",
                     credits_after: fresh?.credits ?? null,
                     clip_urls_json: JSON.stringify(clipUrls),
@@ -657,22 +828,26 @@ export async function runWorkerLoop(cfg, options = {}) {
                     progress_text: "100%",
                     last_activity_at: Date.now(),
                   });
-                  ipc?.notifyWaiters(job.id);
+                  if (updated) {
+                    ipc?.notifyWaiters(job.id);
+                    logWorker(
+                      cfg,
+                      `Job ${job.id} done (${downloads.length} files, credits_after=${fresh?.credits})`
+                    );
+                  }
                   if (fresh && fresh.credits !== null) {
                     const drained = store.failUnaffordableQueuedJobs(fresh.credits, fresh.reset_text);
                     for (const d of drained) ipc?.notifyWaiters(d.id);
                   }
-                  logWorker(
-                    cfg,
-                    `Job ${job.id} done (${downloads.length} files, credits_after=${fresh?.credits})`
-                  );
                 } catch (dlErr) {
-                  store.updateJob(job.id, {
+                  const { updated } = store.updateJobIfNotTerminal(job.id, {
                     state: "error",
                     error: `download_failed: ${dlErr.message}`,
                   });
-                  ipc?.notifyWaiters(job.id);
-                  logWorker(cfg, `Job ${job.id} download error: ${dlErr.message}`);
+                  if (updated) {
+                    ipc?.notifyWaiters(job.id);
+                    logWorker(cfg, `Job ${job.id} download error: ${dlErr.message}`);
+                  }
                 }
                 continue;
               }
@@ -681,7 +856,7 @@ export async function runWorkerLoop(cfg, options = {}) {
               const changed = poll.progressText !== job.progress_text;
               const now = Date.now();
               if (changed) {
-                store.updateJob(job.id, {
+                store.updateJobIfNotTerminal(job.id, {
                   progress_text: poll.progressText,
                   last_activity_at: now,
                 });
@@ -689,12 +864,14 @@ export async function runWorkerLoop(cfg, options = {}) {
                 const timeoutMs = (job.request?.timeout_s || 300) * 1000;
                 const idleFor = now - (job.last_activity_at || job.updated_at || now);
                 if (idleFor > timeoutMs) {
-                  store.updateJob(job.id, {
+                  const { updated } = store.updateJobIfNotTerminal(job.id, {
                     state: "error",
                     error: `stalled_timeout: no progress for ${Math.round(idleFor / 1000)}s`,
                   });
-                  ipc?.notifyWaiters(job.id);
-                  logWorker(cfg, `Job ${job.id} stalled_timeout`);
+                  if (updated) {
+                    ipc?.notifyWaiters(job.id);
+                    logWorker(cfg, `Job ${job.id} stalled_timeout`);
+                  }
                 }
               }
             }
@@ -709,71 +886,93 @@ export async function runWorkerLoop(cfg, options = {}) {
               const expJob = store.getJob(queuedExports[0].id);
               if (expJob && expJob.state === "queued") {
                 if (expJob.cancel_requested) {
-                  store.updateJob(expJob.id, {
+                  store.updateJobIfNotTerminal(expJob.id, {
                     state: "canceled",
                     error: "canceled_before_send",
                   });
                   ipc?.notifyWaiters(expJob.id);
                 } else {
-                  store.updateJob(expJob.id, {
+                  const { updated: enteredExp } = store.updateJobIfNotTerminal(expJob.id, {
                     state: "downloading",
                     progress_text: "exporting",
                     last_activity_at: Date.now(),
                   });
-                  writeReady("busy");
-                  ipc?.notifyWaiters(expJob.id);
-                  try {
-                    const exported = await ops.exportClip(cdp, cfg, expJob);
-                    const { exportEntry, resultObj } = enrichExportResult(exported, expJob);
-                    const req = expJob.request || {};
-                    const previewPath =
-                      exportEntry.preview_path ||
-                      (req.source_kind === "image" ? exportEntry.path : null);
-                    store.updateJob(expJob.id, {
-                      state: "done",
-                      clip_urls_json: JSON.stringify(
-                        exportEntry.clip_url ? [exportEntry.clip_url] : []
-                      ),
-                      output_paths_json: JSON.stringify(
-                        exportEntry.path ? [exportEntry.path] : []
-                      ),
-                      preview_path: previewPath,
-                      result_json: JSON.stringify(resultObj),
-                      progress_text: "100%",
-                      last_activity_at: Date.now(),
-                    });
-                    if (req.source_job_id) {
-                      store.appendSourceJobExport(req.source_job_id, exportEntry);
-                      ipc?.notifyWaiters(req.source_job_id);
-                    }
+                  if (enteredExp) {
+                    writeReady("busy");
                     ipc?.notifyWaiters(expJob.id);
-                    logWorker(
-                      cfg,
-                      `Export job ${expJob.id} done (${exportEntry.quality} -> ${exportEntry.path})`
-                    );
-                  } catch (expErr) {
-                    if (expErr?.authState) {
-                      blockedReason = expErr.message;
-                      store.updateJob(expJob.id, { state: "queued", progress_text: null });
-                      ipc?.notifyWaiters("*");
-                      logWorker(cfg, `Blocked on auth while exporting ${expJob.id}: ${expErr.message}`);
-                    } else if (
-                      expErr?.code === "unsupported_export" ||
-                      /not found in menu/i.test(String(expErr?.message || ""))
-                    ) {
-                      store.updateJob(expJob.id, {
-                        state: "error",
-                        error: `unsupported_export: ${expErr.message}`,
-                      });
-                      ipc?.notifyWaiters(expJob.id);
-                      logWorker(cfg, `Export job ${expJob.id} unsupported: ${expErr.message}`);
-                    } else {
-                      store.updateJob(expJob.id, {
-                        state: "error",
-                        error: `export_failed: ${expErr.message}`,
-                      });
-                      ipc?.notifyWaiters(expJob.id);
-                      logWorker(cfg, `Export job ${expJob.id} error: ${expErr.message}`);
+                    try {
+                      const exported = await ops.exportClip(cdp, cfg, expJob);
+                      const latestBeforeDone = store.getJob(expJob.id);
+                      if (!latestBeforeDone || TERMINAL_STATES.has(latestBeforeDone.state)) {
+                        logWorker(
+                          cfg,
+                          `Skipping export completion write for terminal job ${expJob.id} (state=${latestBeforeDone?.state})`
+                        );
+                      } else {
+                        const { exportEntry, resultObj } = enrichExportResult(exported, expJob);
+                        const req = expJob.request || {};
+                        const previewPath =
+                          exportEntry.preview_path ||
+                          (req.source_kind === "image" ? exportEntry.path : null);
+                        const { updated } = store.updateJobIfNotTerminal(expJob.id, {
+                          state: "done",
+                          clip_urls_json: JSON.stringify(
+                            exportEntry.clip_url ? [exportEntry.clip_url] : []
+                          ),
+                          output_paths_json: JSON.stringify(
+                            exportEntry.path ? [exportEntry.path] : []
+                          ),
+                          preview_path: previewPath,
+                          result_json: JSON.stringify(resultObj),
+                          progress_text: "100%",
+                          last_activity_at: Date.now(),
+                        });
+                        if (updated) {
+                          if (req.source_job_id) {
+                            store.appendSourceJobExport(req.source_job_id, exportEntry);
+                            ipc?.notifyWaiters(req.source_job_id);
+                          }
+                          ipc?.notifyWaiters(expJob.id);
+                          logWorker(
+                            cfg,
+                            `Export job ${expJob.id} done (${exportEntry.quality} -> ${exportEntry.path})`
+                          );
+                        }
+                      }
+                    } catch (expErr) {
+                      if (expErr?.authState) {
+                        blockedReason = expErr.message;
+                        store.updateJobIfNotTerminal(expJob.id, {
+                          state: "queued",
+                          progress_text: null,
+                        });
+                        ipc?.notifyWaiters("*");
+                        logWorker(
+                          cfg,
+                          `Blocked on auth while exporting ${expJob.id}: ${expErr.message}`
+                        );
+                      } else if (
+                        expErr?.code === "unsupported_export" ||
+                        /not found in menu/i.test(String(expErr?.message || ""))
+                      ) {
+                        const { updated } = store.updateJobIfNotTerminal(expJob.id, {
+                          state: "error",
+                          error: `unsupported_export: ${expErr.message}`,
+                        });
+                        if (updated) {
+                          ipc?.notifyWaiters(expJob.id);
+                          logWorker(cfg, `Export job ${expJob.id} unsupported: ${expErr.message}`);
+                        }
+                      } else {
+                        const { updated } = store.updateJobIfNotTerminal(expJob.id, {
+                          state: "error",
+                          error: `export_failed: ${expErr.message}`,
+                        });
+                        if (updated) {
+                          ipc?.notifyWaiters(expJob.id);
+                          logWorker(cfg, `Export job ${expJob.id} error: ${expErr.message}`);
+                        }
+                      }
                     }
                   }
                 }
@@ -806,7 +1005,7 @@ export async function runWorkerLoop(cfg, options = {}) {
                   maxAgeMs: 180_000,
                 });
                 if (!aff.affordable) {
-                  store.updateJob(freshJob.id, { state: "error", error: aff.reason });
+                  store.updateJobIfNotTerminal(freshJob.id, { state: "error", error: aff.reason });
                   ipc?.notifyWaiters(freshJob.id);
                   const drained = store.failUnaffordableQueuedJobs(
                     aff.credits,
@@ -815,78 +1014,94 @@ export async function runWorkerLoop(cfg, options = {}) {
                   for (const d of drained) ipc?.notifyWaiters(d.id);
                   logWorker(cfg, `Pre-dispatch fail-fast ${freshJob.id}: ${aff.reason}`);
                 } else {
-                  store.updateJob(freshJob.id, {
+                  const { updated: enteredStart } = store.updateJobIfNotTerminal(freshJob.id, {
                     state: "starting",
                     last_activity_at: Date.now(),
                   });
-                  writeReady("busy");
-                  let pressed = false;
-                  try {
-                    const submitted = await ops.submitJobInNewChat(cdp, cfg, freshJob, {
-                      availableCredits: latestCreds?.credits ?? null,
-                      resetText: latestCreds?.reset_text ?? null,
-                      onBeforePress: async (conf) => {
-                        pressed = true;
-                        store.updateJob(freshJob.id, {
-                          state: "sending",
-                          estimated_credits: conf.estimatedCredits ?? freshJob.estimated_credits,
-                          last_activity_at: Date.now(),
-                        });
-                      },
-                    });
-                    lastSubmitAt = Date.now();
-                    store.updateJob(freshJob.id, {
-                      state: "running",
-                      chat_url: submitted.chatUrl,
-                      estimated_credits: submitted.estimatedCredits,
-                      progress_text: "0%",
-                      last_activity_at: Date.now(),
-                    });
-                    ipc?.notifyWaiters(freshJob.id);
-                    logWorker(
-                      cfg,
-                      `Dispatched job ${freshJob.id} (${freshJob.kind}) -> ${submitted.chatUrl} (est=${submitted.estimatedCredits} credits)`
-                    );
-                  } catch (err) {
-                    if (err.code === "credits_exhausted") {
-                      const fresh = await ops.readLiveCredits(cdp, cfg).catch(() => ({}));
-                      lastCreditsRefreshAt = Date.now();
-                      store.updateJob(freshJob.id, { state: "error", error: err.message });
-                      ipc?.notifyWaiters(freshJob.id);
-                      if (fresh && fresh.credits !== null && fresh.credits !== undefined) {
-                        const drained = store.failUnaffordableQueuedJobs(
-                          fresh.credits,
-                          fresh.reset_text
-                        );
-                        for (const d of drained) ipc?.notifyWaiters(d.id);
-                      } else if ((freshJob.estimated_credits ?? 0) > 0) {
-                        const drained = store.failUnaffordableQueuedJobs(0, latestCreds?.reset_text);
-                        for (const d of drained) ipc?.notifyWaiters(d.id);
-                      }
-                      logWorker(cfg, `Submit credits_exhausted ${freshJob.id}: ${err.message}`);
-                    } else if (err.code === "credit_cap_exceeded") {
-                      store.updateJob(freshJob.id, { state: "error", error: err.message });
-                      ipc?.notifyWaiters(freshJob.id);
-                      logWorker(cfg, `Submit credit_cap_exceeded ${freshJob.id}: ${err.message}`);
-                    } else if (err.authState) {
-                      blockedReason = err.message;
-                      store.updateJob(freshJob.id, { state: "queued" });
-                      ipc?.notifyWaiters("*");
-                      logWorker(
-                        cfg,
-                        `Blocked on auth while dispatching ${freshJob.id}: ${err.message}`
-                      );
-                    } else if (pressed || err.pressed) {
-                      store.updateJob(freshJob.id, {
-                        state: "unconfirmed",
-                        error: err.message,
+                  if (enteredStart) {
+                    writeReady("busy");
+                    let pressed = false;
+                    try {
+                      const submitted = await ops.submitJobInNewChat(cdp, cfg, freshJob, {
+                        availableCredits: latestCreds?.credits ?? null,
+                        resetText: latestCreds?.reset_text ?? null,
+                        onBeforePress: async (conf) => {
+                          pressed = true;
+                          store.updateJobIfNotTerminal(freshJob.id, {
+                            state: "sending",
+                            estimated_credits: conf.estimatedCredits ?? freshJob.estimated_credits,
+                            last_activity_at: Date.now(),
+                          });
+                        },
                       });
-                      ipc?.notifyWaiters(freshJob.id);
-                      logWorker(cfg, `Job ${freshJob.id} unconfirmed after press: ${err.message}`);
-                    } else {
-                      store.updateJob(freshJob.id, { state: "error", error: err.message });
-                      ipc?.notifyWaiters(freshJob.id);
-                      logWorker(cfg, `Job ${freshJob.id} launch error: ${err.message}`);
+                      lastSubmitAt = Date.now();
+                      const { updated } = store.updateJobIfNotTerminal(freshJob.id, {
+                        state: "running",
+                        chat_url: submitted.chatUrl,
+                        estimated_credits: submitted.estimatedCredits,
+                        progress_text: "0%",
+                        last_activity_at: Date.now(),
+                      });
+                      if (updated) {
+                        ipc?.notifyWaiters(freshJob.id);
+                        logWorker(
+                          cfg,
+                          `Dispatched job ${freshJob.id} (${freshJob.kind}) -> ${submitted.chatUrl} (est=${submitted.estimatedCredits} credits)`
+                        );
+                      }
+                    } catch (err) {
+                      if (err.code === "credits_exhausted") {
+                        const fresh = await ops.readLiveCredits(cdp, cfg).catch(() => ({}));
+                        lastCreditsRefreshAt = Date.now();
+                        store.updateJobIfNotTerminal(freshJob.id, {
+                          state: "error",
+                          error: err.message,
+                        });
+                        ipc?.notifyWaiters(freshJob.id);
+                        if (fresh && fresh.credits !== null && fresh.credits !== undefined) {
+                          const drained = store.failUnaffordableQueuedJobs(
+                            fresh.credits,
+                            fresh.reset_text
+                          );
+                          for (const d of drained) ipc?.notifyWaiters(d.id);
+                        } else if ((freshJob.estimated_credits ?? 0) > 0) {
+                          const drained = store.failUnaffordableQueuedJobs(
+                            0,
+                            latestCreds?.reset_text
+                          );
+                          for (const d of drained) ipc?.notifyWaiters(d.id);
+                        }
+                        logWorker(cfg, `Submit credits_exhausted ${freshJob.id}: ${err.message}`);
+                      } else if (err.code === "credit_cap_exceeded") {
+                        store.updateJobIfNotTerminal(freshJob.id, {
+                          state: "error",
+                          error: err.message,
+                        });
+                        ipc?.notifyWaiters(freshJob.id);
+                        logWorker(cfg, `Submit credit_cap_exceeded ${freshJob.id}: ${err.message}`);
+                      } else if (err.authState) {
+                        blockedReason = err.message;
+                        store.updateJobIfNotTerminal(freshJob.id, { state: "queued" });
+                        ipc?.notifyWaiters("*");
+                        logWorker(
+                          cfg,
+                          `Blocked on auth while dispatching ${freshJob.id}: ${err.message}`
+                        );
+                      } else if (pressed || err.pressed) {
+                        store.updateJobIfNotTerminal(freshJob.id, {
+                          state: "unconfirmed",
+                          error: err.message,
+                        });
+                        ipc?.notifyWaiters(freshJob.id);
+                        logWorker(cfg, `Job ${freshJob.id} unconfirmed after press: ${err.message}`);
+                      } else {
+                        store.updateJobIfNotTerminal(freshJob.id, {
+                          state: "error",
+                          error: err.message,
+                        });
+                        ipc?.notifyWaiters(freshJob.id);
+                        logWorker(cfg, `Job ${freshJob.id} launch error: ${err.message}`);
+                      }
                     }
                   }
                 }
@@ -907,7 +1122,9 @@ export async function runWorkerLoop(cfg, options = {}) {
       if (shuttingDown) break;
       const activeCount = store.listByStates(["running", "downloading"]).length;
       const remainingQueued = store.listByStates(["queued"]);
-      writeReady(blockedReason ? "blocked" : activeCount > 0 ? "busy" : "idle");
+      writeReady(
+        blockedReason ? "blocked" : activeCount > 0 || remainingQueued.length > 0 ? "busy" : "idle"
+      );
 
       // Avoid artificial multi-second stall when more queued exports are ready right away
       if (
@@ -941,12 +1158,7 @@ export async function runWorkerLoop(cfg, options = {}) {
     try {
       store.close();
     } catch {}
-    try {
-      fs.closeSync(lockFd);
-    } catch {}
-    try {
-      fs.unlinkSync(cfg.runnerLockPath);
-    } catch {}
+    releaseRunnerLock(cfg, lock);
   }
   return { exited: true };
 }
@@ -987,8 +1199,12 @@ function validateAndNormalizeRequest(cfg, kind, opts) {
 
   if (kind === "animate") {
     if (!opts.start_frame) throw new Error("start_frame is required");
-    const startFrame = validateLocalImageFile(opts.start_frame, "start_frame");
-    const endFrame = opts.end_frame ? validateLocalImageFile(opts.end_frame, "end_frame") : null;
+    const startFrame = validateLocalImageFile(opts.start_frame, "start_frame", {
+      requireAbsolute: false,
+    });
+    const endFrame = opts.end_frame
+      ? validateLocalImageFile(opts.end_frame, "end_frame", { requireAbsolute: false })
+      : null;
 
     const aspectRatio = opts.aspect_ratio || "9:16";
     if (!["16:9", "9:16"].includes(aspectRatio)) {

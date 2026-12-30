@@ -278,6 +278,14 @@ export class JobStore {
   }
 
   updateJob(id, patch) {
+    return this._updateJobInternal(id, patch, { onlyIfNotTerminal: false }).job;
+  }
+
+  updateJobIfNotTerminal(id, patch) {
+    return this._updateJobInternal(id, patch, { onlyIfNotTerminal: true });
+  }
+
+  _updateJobInternal(id, patch, { onlyIfNotTerminal = false } = {}) {
     const allowed = new Set([
       "state",
       "chat_url",
@@ -302,8 +310,13 @@ export class JobStore {
     cols.push("updated_at = ?");
     vals.push(Date.now());
     vals.push(id);
-    this.db.prepare(`UPDATE jobs SET ${cols.join(", ")} WHERE id = ?`).run(...vals);
-    return this.getJob(id);
+    const guard = onlyIfNotTerminal
+      ? " AND state NOT IN ('done', 'error', 'canceled', 'unconfirmed')"
+      : "";
+    const res = this.db
+      .prepare(`UPDATE jobs SET ${cols.join(", ")} WHERE id = ?${guard}`)
+      .run(...vals);
+    return { job: this.getJob(id), updated: Number(res.changes || 0) > 0 };
   }
 
   recoverInterrupted() {
@@ -326,7 +339,31 @@ export class JobStore {
          WHERE kind = 'export' AND state = 'downloading'`
       )
       .run(now);
-    return Number(res.changes || 0) + Number(expRes.changes || 0);
+    const dlResumeRes = this.db
+      .prepare(
+        `UPDATE jobs
+         SET state = 'running',
+             progress_text = 'resuming_download',
+             last_activity_at = ?,
+             updated_at = ?
+         WHERE kind != 'export' AND state = 'downloading' AND chat_url IS NOT NULL AND chat_url != ''`
+      )
+      .run(now, now);
+    const dlUnconfRes = this.db
+      .prepare(
+        `UPDATE jobs
+         SET state = 'unconfirmed',
+             error = COALESCE(error, 'runner_interrupted_check_flow'),
+             updated_at = ?
+         WHERE kind != 'export' AND state = 'downloading' AND (chat_url IS NULL OR chat_url = '')`
+      )
+      .run(now);
+    return (
+      Number(res.changes || 0) +
+      Number(expRes.changes || 0) +
+      Number(dlResumeRes.changes || 0) +
+      Number(dlUnconfRes.changes || 0)
+    );
   }
 
   appendSourceJobExport(sourceJobId, exportEntry) {

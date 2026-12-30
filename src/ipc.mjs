@@ -89,13 +89,16 @@ export function sanitizeErrorText(input) {
   }
   text = text
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<redacted-email>")
-    .replace(/(Authorization\s*:\s*)(?:Bearer\s+)?[^\s,;]+/gi, "$1<redacted>")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer <redacted>")
+    .replace(
+      /(Authorization\s*:\s*)(?:(?:Bearer|Basic|Digest|Token)\s+)?[^\s,;]+/gi,
+      "$1<redacted>"
+    )
+    .replace(/\b(?:Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "<redacted-auth>")
     .replace(/(Cookie\s*:\s*)[^\r\n]+/gi, "$1<redacted>")
     .replace(/\bya29\.[0-9A-Za-z._-]{10,}/g, "<redacted-token>")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, "<redacted-key>")
     .replace(
-      /([?&](?:token|key|sig|signature|auth|cookie|session|secret|access_token)=)[^&\s]+/gi,
+      /([?&](?:token|key|api_key|apikey|sig|signature|auth|cookie|session|secret|access_token|refresh_token|id_token|client_secret)=)[^&\s]+/gi,
       "$1<redacted>"
     )
     .replace(/\/Users\/[^/\s'"]+/g, "~")
@@ -157,9 +160,16 @@ function validateRequestId(requestId) {
   return requestId;
 }
 
-export function validateLocalImageFile(filePath, fieldName) {
+export function validateLocalImageFile(filePath, fieldName, { requireAbsolute = true } = {}) {
   if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) {
     throw new IpcError(400, "invalid_request", `${fieldName} must be a valid local file path`);
+  }
+  if (requireAbsolute && !path.isAbsolute(filePath)) {
+    throw new IpcError(
+      400,
+      "invalid_request",
+      `${fieldName} must be an absolute local file path`
+    );
   }
   const resolved = path.resolve(filePath);
   const ext = path.extname(resolved).toLowerCase();
@@ -186,6 +196,9 @@ function validateOutputDir(outputDir, fallback) {
   if (outputDir === undefined || outputDir === null || outputDir === "") return fallback;
   if (typeof outputDir !== "string" || !outputDir.trim() || outputDir.includes("\0")) {
     throw new IpcError(400, "invalid_request", "output_dir must be a valid directory path");
+  }
+  if (!path.isAbsolute(outputDir)) {
+    throw new IpcError(400, "invalid_request", "output_dir must be an absolute directory path");
   }
   const resolved = path.resolve(outputDir);
   if (fs.existsSync(resolved)) {
@@ -238,7 +251,10 @@ export function validateIpcJobRequest(cfg, kind, opts = {}) {
       throw new IpcError(400, "invalid_request", "prompt is required");
     }
     const modelRaw = opts.model === undefined || opts.model === null ? "nano-banana-3" : opts.model;
-    if (typeof modelRaw !== "string" || !IMAGE_MODEL_ALIASES[modelRaw.trim().toLowerCase()]) {
+    if (
+      typeof modelRaw !== "string" ||
+      !Object.hasOwn(IMAGE_MODEL_ALIASES, modelRaw.trim().toLowerCase())
+    ) {
       throw new IpcError(
         400,
         "invalid_request",
@@ -260,7 +276,10 @@ export function validateIpcJobRequest(cfg, kind, opts = {}) {
     const resolution = resRaw.toUpperCase();
     const thinkingRaw =
       opts.thinking === undefined || opts.thinking === null ? "medium" : opts.thinking;
-    if (typeof thinkingRaw !== "string" || !THINKING_ALIASES[thinkingRaw.trim().toLowerCase()]) {
+    if (
+      typeof thinkingRaw !== "string" ||
+      !Object.hasOwn(THINKING_ALIASES, thinkingRaw.trim().toLowerCase())
+    ) {
       throw new IpcError(400, "invalid_request", "Invalid thinking level: expected low, medium, or high");
     }
     const dlRaw =
@@ -307,7 +326,10 @@ export function validateIpcJobRequest(cfg, kind, opts = {}) {
 
   // Shared validation for video & animate
   const modelRaw = opts.model === undefined || opts.model === null ? "omni" : opts.model;
-  if (typeof modelRaw !== "string" || !VIDEO_MODEL_ALIASES[modelRaw.trim().toLowerCase()]) {
+  if (
+    typeof modelRaw !== "string" ||
+    !Object.hasOwn(VIDEO_MODEL_ALIASES, modelRaw.trim().toLowerCase())
+  ) {
     throw new IpcError(
       400,
       "invalid_request",
@@ -675,6 +697,20 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
+const KNOWN_DOMAIN_ERROR_STATUS = Object.freeze(
+  Object.assign(Object.create(null), {
+    invalid_request: { status: 400, retryable: false },
+    invalid_json: { status: 400, retryable: false },
+    job_not_found: { status: 404, retryable: false },
+    idempotency_conflict: { status: 409, retryable: false },
+    busy: { status: 409, retryable: true },
+    credit_cap_exceeded: { status: 422, retryable: false },
+    unsupported_export: { status: 422, retryable: false },
+    credits_exhausted: { status: 429, retryable: false },
+    flow_blocked: { status: 503, retryable: true },
+  })
+);
+
 function sendError(res, err, extraHeaders = {}) {
   if (err instanceof IpcError) {
     const connHeaders =
@@ -695,27 +731,44 @@ function sendError(res, err, extraHeaders = {}) {
     );
     return;
   }
-  const code = err?.code || "internal_error";
-  const status =
-    code === "idempotency_conflict"
-      ? 409
-      : code === "credits_exhausted"
-      ? 429
-      : code === "credit_cap_exceeded"
-      ? 422
-      : code === "invalid_request"
-      ? 400
-      : 500;
+  const rawCode = typeof err?.code === "string" ? err.code : "";
+  const mapped = Object.hasOwn(KNOWN_DOMAIN_ERROR_STATUS, rawCode)
+    ? KNOWN_DOMAIN_ERROR_STATUS[rawCode]
+    : null;
+  if (mapped) {
+    const details =
+      err?.details && typeof err.details === "object"
+        ? err.details
+        : err?.existing_job_id
+        ? { existing_job_id: err.existing_job_id }
+        : {};
+    sendJson(
+      res,
+      mapped.status,
+      {
+        ok: false,
+        error: {
+          code: rawCode,
+          message: sanitizeErrorText(err?.message || rawCode) || rawCode,
+          retryable: mapped.retryable,
+          details: sanitizeDetails(details),
+        },
+      },
+      extraHeaders
+    );
+    return;
+  }
+  // Never leak raw Node.js error codes, stack traces, or internal details on HTTP 500
   sendJson(
     res,
-    status,
+    500,
     {
       ok: false,
       error: {
-        code,
-        message: sanitizeErrorText(err?.message || "Internal server error"),
-        retryable: status >= 500 || status === 409,
-        details: sanitizeDetails(err?.details || (err?.existing_job_id ? { existing_job_id: err.existing_job_id } : {})),
+        code: "internal_error",
+        message: "Internal server error",
+        retryable: true,
+        details: {},
       },
     },
     extraHeaders
@@ -834,19 +887,25 @@ export function probeUnixSocket(socketPath, timeoutMs = 150) {
 
 export async function prepareUnixSocket(socketPath) {
   ensureSocketParentDir(socketPath);
-  let exists = false;
+  let stat = null;
   try {
-    fs.lstatSync(socketPath);
-    exists = true;
+    stat = fs.lstatSync(socketPath);
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
   }
-  if (exists) {
+  if (stat) {
+    if (!stat.isSocket()) {
+      throw new Error(`Refusing to unlink non-socket path at ${socketPath}`);
+    }
     const active = await probeUnixSocket(socketPath, 150);
     if (active) {
       throw new Error(`Refusing to overwrite active Unix socket at ${socketPath}`);
     }
     try {
+      const current = fs.lstatSync(socketPath);
+      if (!current.isSocket()) {
+        throw new Error(`Refusing to unlink non-socket path at ${socketPath}`);
+      }
       fs.unlinkSync(socketPath);
     } catch (err) {
       if (err.code !== "ENOENT") throw err;
@@ -867,6 +926,7 @@ export function createIpcServer({
   let activeRequests = 0;
   let closing = false;
   let boundSocket = false;
+  let boundSocketIno = null;
   const waiters = new Set();
 
   const notifyWaiters = (jobId = "*") => {
@@ -973,6 +1033,19 @@ export function createIpcServer({
       requestId,
       estimatedCredits,
     });
+    if (replayed && job.state === "error" && String(job.error || "").startsWith("credits_exhausted:")) {
+      const snap = readCreditsSnapshot(cfg);
+      throw new IpcError(429, "credits_exhausted", job.error, {
+        retryable: false,
+        details: {
+          job_id: job.id,
+          idempotent_replay: true,
+          required_credits: estimatedCredits,
+          available_credits: snap?.credits ?? null,
+          credits_reset_text: snap?.reset_text ?? null,
+        },
+      });
+    }
     if (!replayed) {
       onWake();
       onJobChanged(job.id);
@@ -1038,31 +1111,37 @@ export function createIpcServer({
         resolve();
       };
 
-      const checkNow = () => {
+      const checkNow = (deadlineReached = false) => {
         if (finished) return;
-        if (res.destroyed || res.writableEnded) {
+        try {
+          if (res.destroyed || res.writableEnded) {
+            cleanup();
+            return;
+          }
+          const latest = store.getJob(jobId);
+          if (!latest) {
+            cleanup();
+            sendError(
+              res,
+              new IpcError(404, "job_not_found", `Job not found: ${jobId}`, {
+                details: { job_id: jobId },
+              })
+            );
+            return;
+          }
+          if (
+            deadlineReached ||
+            TERMINAL_STATES.has(latest.state) ||
+            runtime.getBlockedReason() ||
+            closing ||
+            Date.now() >= deadlineMs
+          ) {
+            cleanup();
+            sendJson(res, 200, { ok: true, ...formatIpcJob(cfg, latest, store, runtime) });
+          }
+        } catch (err) {
           cleanup();
-          return;
-        }
-        const latest = store.getJob(jobId);
-        if (!latest) {
-          cleanup();
-          sendError(
-            res,
-            new IpcError(404, "job_not_found", `Job not found: ${jobId}`, {
-              details: { job_id: jobId },
-            })
-          );
-          return;
-        }
-        if (
-          TERMINAL_STATES.has(latest.state) ||
-          runtime.getBlockedReason() ||
-          closing ||
-          Date.now() >= deadlineMs
-        ) {
-          cleanup();
-          sendJson(res, 200, { ok: true, ...formatIpcJob(cfg, latest, store, runtime) });
+          sendError(res, err);
         }
       };
 
@@ -1072,18 +1151,45 @@ export function createIpcServer({
         }
       };
 
-      const waiter = { jobId, wake: checkNow, abort: cleanup };
+      const waiter = { jobId, wake: () => checkNow(false), abort: cleanup };
       waiters.add(waiter);
       res.on("close", onDisconnect);
 
-      const deadlineTimer = setTimeout(checkNow, Math.max(1, deadlineMs - Date.now()));
-      const fallbackTimer = setInterval(checkNow, 250);
+      const deadlineTimer = setTimeout(() => checkNow(true), Math.max(1, deadlineMs - Date.now()));
+      const fallbackTimer = setInterval(() => checkNow(false), 250);
       if (typeof fallbackTimer.unref === "function") fallbackTimer.unref();
     });
   };
 
+  const buildBusyCreditsError = (message) => {
+    const summary = store.summary();
+    const queuedCount = summary.queued || 0;
+    const activeCount = Math.max(0, (summary.active || 0) - queuedCount);
+    const cached = formatCreditsPayload(readCreditsSnapshot(cfg), { refreshed: false });
+    return new IpcError(
+      409,
+      "busy",
+      message ||
+        "Worker is busy with active or queued jobs; live credits refresh skipped to avoid interrupting UI transactions",
+      {
+        retryable: true,
+        details: {
+          worker_state: runtime.getBlockedReason() ? "blocked" : "busy",
+          active_count: activeCount,
+          queued_count: queuedCount,
+          cached,
+        },
+      }
+    );
+  };
+
   const routeRequest = async (req, res) => {
-    const urlObj = new URL(req.url || "/", "http://localhost");
+    let urlObj;
+    try {
+      urlObj = new URL(req.url || "/", "http://localhost");
+    } catch {
+      throw new IpcError(400, "invalid_request", "Malformed request URL");
+    }
     const pathname = urlObj.pathname;
     const method = (req.method || "GET").toUpperCase();
 
@@ -1106,7 +1212,10 @@ export function createIpcServer({
       const blockedReason = sanitizeErrorText(runtime.getBlockedReason());
       const state = blockedReason
         ? "blocked"
-        : activeCount > 0 || runtime.isUiBusy() || runtime.isCreditsRefreshInFlight()
+        : activeCount > 0 ||
+          queuedCount > 0 ||
+          runtime.isUiBusy() ||
+          runtime.isCreditsRefreshInFlight()
         ? "busy"
         : "idle";
       sendJson(res, 200, {
@@ -1158,28 +1267,12 @@ export function createIpcServer({
       }
 
       const summary = store.summary();
-      const queuedCount = summary.queued || 0;
-      const activeCount = Math.max(0, (summary.active || 0) - queuedCount);
       if (
         runtime.isUiBusy() ||
         runtime.isCreditsRefreshInFlight() ||
         summary.active > 0
       ) {
-        const cached = formatCreditsPayload(readCreditsSnapshot(cfg), { refreshed: false });
-        throw new IpcError(
-          409,
-          "busy",
-          "Worker is busy with active or queued jobs; live credits refresh skipped to avoid interrupting UI transactions",
-          {
-            retryable: true,
-            details: {
-              worker_state: runtime.getBlockedReason() ? "blocked" : "busy",
-              active_count: activeCount,
-              queued_count: queuedCount,
-              cached,
-            },
-          }
-        );
+        throw buildBusyCreditsError();
       }
 
       try {
@@ -1191,11 +1284,7 @@ export function createIpcServer({
       } catch (err) {
         if (err instanceof IpcError) throw err;
         if (err?.code === "busy") {
-          const cached = formatCreditsPayload(readCreditsSnapshot(cfg), { refreshed: false });
-          throw new IpcError(409, "busy", err.message || "Worker is busy", {
-            retryable: true,
-            details: { cached },
-          });
+          throw buildBusyCreditsError(err.message);
         }
         if (err?.authState) {
           const cached = formatCreditsPayload(readCreditsSnapshot(cfg), { refreshed: false });
@@ -1208,7 +1297,7 @@ export function createIpcServer({
             },
           });
         }
-        throw new IpcError(500, "internal_error", err?.message || "Failed to refresh live credits", {
+        throw new IpcError(500, "internal_error", "Failed to refresh live credits", {
           retryable: true,
         });
       }
@@ -1435,6 +1524,11 @@ export function createIpcServer({
         });
         boundSocket = true;
         fs.chmodSync(cfg.socketPath, 0o600);
+        try {
+          boundSocketIno = fs.lstatSync(cfg.socketPath).ino;
+        } catch {
+          boundSocketIno = null;
+        }
       } finally {
         process.umask(prevUmask);
       }
@@ -1467,12 +1561,16 @@ export function createIpcServer({
       if (boundSocket) {
         boundSocket = false;
         try {
-          fs.unlinkSync(cfg.socketPath);
+          const curStat = fs.lstatSync(cfg.socketPath);
+          if (curStat.isSocket() && (boundSocketIno === null || curStat.ino === boundSocketIno)) {
+            fs.unlinkSync(cfg.socketPath);
+          }
         } catch (err) {
           if (err.code !== "ENOENT") {
             // ignore cleanup errors on shutdown
           }
         }
+        boundSocketIno = null;
       }
     },
   };
