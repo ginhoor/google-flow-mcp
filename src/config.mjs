@@ -13,6 +13,7 @@ export const MAX_RUNNING_MIN = 1;
 export const MAX_RUNNING_MAX = 5;
 export const DEFAULT_MAX_CREDITS = 100;
 export const DEFAULT_COOLDOWN_MS = 2500;
+export const DEFAULT_IDLE_EXIT_MS = 10 * 60 * 1000;
 
 export function clampMaxRunning(val) {
   const n = Number.parseInt(String(val ?? DEFAULT_MAX_RUNNING), 10);
@@ -24,6 +25,9 @@ export function getConfig(env = process.env) {
   const home =
     env.GOOGLE_FLOW_WORKER_HOME ||
     path.join(os.homedir(), "Library", "Application Support", "Google Flow Worker");
+  const socketPath = env.GOOGLE_FLOW_WORKER_SOCK
+    ? path.resolve(env.GOOGLE_FLOW_WORKER_SOCK)
+    : path.join(home, "worker.sock");
   const cdpHost = env.GOOGLE_FLOW_CDP_HOST || DEFAULT_CDP_HOST;
   const cdpPort = Number.parseInt(env.GOOGLE_FLOW_CDP_PORT || String(DEFAULT_CDP_PORT), 10);
   const chromeBin = env.GOOGLE_FLOW_CHROME_BIN || DEFAULT_CHROME_BIN;
@@ -36,6 +40,10 @@ export function getConfig(env = process.env) {
     env.GOOGLE_FLOW_COOLDOWN_MS || String(DEFAULT_COOLDOWN_MS),
     10
   );
+  const idleExitRaw =
+    env.GOOGLE_FLOW_IDLE_EXIT_MS !== undefined && env.GOOGLE_FLOW_IDLE_EXIT_MS !== ""
+      ? Number.parseInt(String(env.GOOGLE_FLOW_IDLE_EXIT_MS), 10)
+      : DEFAULT_IDLE_EXIT_MS;
 
   if (!Number.isInteger(cdpPort) || cdpPort < 1024 || cdpPort > 65535) {
     throw new Error(`Invalid GOOGLE_FLOW_CDP_PORT: ${env.GOOGLE_FLOW_CDP_PORT}`);
@@ -43,9 +51,13 @@ export function getConfig(env = process.env) {
   if (cdpHost !== "127.0.0.1" && cdpHost !== "localhost") {
     throw new Error(`Refusing non-loopback CDP host: ${cdpHost}`);
   }
+  if (!Number.isInteger(idleExitRaw) || idleExitRaw < 0) {
+    throw new Error(`Invalid GOOGLE_FLOW_IDLE_EXIT_MS: ${env.GOOGLE_FLOW_IDLE_EXIT_MS}`);
+  }
 
   return {
     home,
+    socketPath,
     profileDir: path.join(home, "chrome-profile"),
     downloadsDir: path.join(home, "downloads"),
     previewsDir: path.join(home, "previews"),
@@ -64,11 +76,37 @@ export function getConfig(env = process.env) {
     maxCreditsPerJob: Number.isFinite(maxCreditsPerJob) ? maxCreditsPerJob : DEFAULT_MAX_CREDITS,
     maxRunning,
     cooldownMs: Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : DEFAULT_COOLDOWN_MS,
+    idleExitMs: idleExitRaw,
   };
+}
+
+function isSharedTempRoot(dirPath) {
+  const resolved = path.resolve(dirPath);
+  const shared = new Set(["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", path.resolve(os.tmpdir())]);
+  return shared.has(resolved);
+}
+
+export function ensureSocketParentDir(socketPath) {
+  const dir = path.dirname(path.resolve(socketPath));
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!isSharedTempRoot(dir)) {
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {}
+  }
+  return dir;
 }
 
 export function ensureRuntimeDirs(cfg) {
   for (const dir of [cfg.home, cfg.profileDir, cfg.downloadsDir, cfg.previewsDir]) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (!isSharedTempRoot(cfg.home)) {
+    try {
+      fs.chmodSync(cfg.home, 0o700);
+    } catch {}
+  }
+  if (cfg.socketPath) {
+    ensureSocketParentDir(cfg.socketPath);
   }
 }

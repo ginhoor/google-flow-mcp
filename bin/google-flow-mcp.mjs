@@ -8,6 +8,7 @@ import { downloadClip, getFlowCredits } from "../src/driver.mjs";
 import {
   cancelJob,
   configureSettings,
+  ensureWorkerRunning,
   getResultById,
   getStatus,
   runWorkerLoop,
@@ -81,6 +82,9 @@ function parseFlags(argv) {
       case "--cooldown-ms":
         opts.cooldown_ms = Number.parseInt(next(), 10);
         break;
+      case "--idle-exit-ms":
+        opts.idle_exit_ms = Number.parseInt(next(), 10);
+        break;
       case "--timeout":
         opts.timeout_s = Number.parseInt(next(), 10);
         break;
@@ -132,6 +136,31 @@ async function main() {
     case "worker":
       await runWorkerLoop(cfg);
       return;
+    case "ensure-worker": {
+      const opts = parseFlags(rest);
+      const timeoutMs =
+        opts.timeout_s !== undefined && Number.isFinite(opts.timeout_s)
+          ? opts.timeout_s * 1000
+          : 6000;
+      const res = await ensureWorkerRunning(cfg, { timeoutMs });
+      console.log(
+        JSON.stringify(
+          {
+            ok: Boolean(res.ok),
+            pid: res.pid ?? null,
+            socket_path: res.socket_path || cfg.socketPath,
+            ready: Boolean(res.ready),
+            reused: Boolean(res.reused),
+            ipc_version: res.ipc_version || "1",
+            ...(res.error ? { error: res.error } : {}),
+          },
+          null,
+          2
+        )
+      );
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
     case "launch": {
       const opts = parseFlags(rest);
       console.log(
@@ -218,6 +247,7 @@ async function main() {
             max_running: opts.max_running,
             max_credits: opts.max_credits,
             cooldown_ms: opts.cooldown_ms,
+            idle_exit_ms: opts.idle_exit_ms,
           }),
           null,
           2
@@ -291,7 +321,7 @@ async function main() {
     }
     default:
       console.error(
-        "Usage: google-flow-mcp <mcp|worker|launch [--focus]|health|credits [--cached]|video|image|animate|status [job_id]|result <job_id>|watch <job_ids...> [--all]|cancel <job_id> [--force]|settings|download|inspect|screenshot [path]|jobs|print-mcp-config|stop>"
+        "Usage: google-flow-mcp <mcp|worker|ensure-worker|launch [--focus]|health|credits [--cached]|video|image|animate|status [job_id]|result <job_id>|watch <job_ids...> [--all]|cancel <job_id> [--force]|settings|download|inspect|screenshot [path]|jobs|print-mcp-config|stop>"
       );
       process.exitCode = 1;
   }
